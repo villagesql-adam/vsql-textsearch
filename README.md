@@ -17,8 +17,13 @@ The column type and the SQL surface are work in progress:
 - Text is indexed only in a `DOC(n)` column, a type of this extension, of
   at most 12000 bytes. VARCHAR and TEXT columns are not supported yet.
 - A search is `ORDER BY bm25_distance(column, 'query') LIMIT n`, served by
-  the index. There is no other search syntax, and `bm25_distance` works
-  only in a query the index serves.
+  the index, and `bm25_distance` works only in a query the index serves. A
+  Boolean filter rides along inside the query argument,
+  `bm25_query('query', 'filter')`, because the server passes the index only
+  one constant argument; and that value must come through a user variable
+  or a prepared-statement parameter, because the server converts only a
+  literal, a parameter or a variable to the column's type. That transport
+  is temporary; the filter itself is not (see "Filters").
 - Creating an index on a table that already has rows is not tested yet;
   every test creates it on an empty table.
 - The maintenance functions (`bm25_indexes`, `bm25_status`, `bm25_spill`,
@@ -44,7 +49,10 @@ many segments of one size merge into the next size.
 
 `bm25_distance` is the negated BM25 score, so the best match comes first in
 ascending order. It is computed with the statistics of an index scan of the
-same query, so it only works in a query that the index serves.
+same query, so it only works in a query that the index serves; elsewhere it
+fails with an error. One case is not caught: two scans with the same query
+text in one statement (two bm25 indexes in a join or subquery) share
+statistics, so a score in the select list may come from the other index.
 
 `DOC(n)` is text of up to `n` bytes of UTF-8, `n` from 1 to 12000. The
 extension keeps DOC values in its own column store, in fixed-size records
@@ -54,6 +62,51 @@ near the longest expected document: every value takes the full record.
 The bm25 index keys its documents by those column references (the server
 maps a reference to its row) and keeps no copy of the text. The column
 store is the one vsql-vector uses for SVECTOR.
+
+## Filters
+
+```sql
+SET @q = bm25_query('lazy fox', 'dog & !cat');
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+
+-- or, from an application, the value as a parameter:
+--   ... ORDER BY bm25_distance(body, ?) LIMIT 10
+```
+
+`bm25_distance(body, bm25_query(...))` directly is refused ("Incorrect DOC
+value"): the server converts the query to the column's type only from a
+literal, a parameter or a user variable.
+
+The ranked text and the filter read words differently. The ranked text
+(the second argument of `bm25_distance`, or the first of `bm25_query`)
+matches documents with any of its words, ranked so that documents with more
+of them score higher, as in Lucene and Elasticsearch by default and in the
+BEIR results above. In the filter, as in PostgreSQL's tsquery, a space means
+AND. To require all the words of the ranked text, repeat them in the filter:
+`bm25_query('lazy fox', 'lazy fox')`.
+
+The first argument of `bm25_query` is ranked as usual; the second is a
+Boolean filter. The scan returns only the rows whose text matches the
+filter, still in score order and with the same scores, so `LIMIT` counts
+matching rows. A NULL filter is no filter. The filter syntax follows
+PostgreSQL's tsquery operators: `a & b`, `a | b`, `!a`, grouping, `a b`
+(both), `"a b c"` (phrase), `a <-> b` and `a <3> b` (word distance), and
+`datab*` (prefix). It is analyzed with the index's analyzer, like the
+indexed text. The filter narrows what the ranked query finds; it does not
+add rows the ranked query does not find.
+
+The index decides terms, prefixes and the Boolean operators from its
+postings, before scoring, without reading any document. Segments store no
+word positions yet, so for a phrase or word distance the postings only
+establish that a document has all the words; those candidates are read
+from the column store and checked against their text. `bm25_status()`
+counts filtered candidates and those reads (`filter.verified`); reads are
+the cost to bring to zero, by storing positions.
+
+Only the way the filter reaches the scan is temporary
+(src/vef/query_value.h). The filter's evaluation over postings
+(src/index/text_index.cc) and the text check (src/query/text_matcher.h) are
+meant to stay once the server can pass the filter as its own argument.
 
 ## Maintenance (temporary interface)
 

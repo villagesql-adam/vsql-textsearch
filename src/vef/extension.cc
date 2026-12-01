@@ -32,6 +32,7 @@
 
 #include "storage/storage.h"
 #include "vef/bm25_index.h"
+#include "vef/query_value.h"
 
 namespace {
 
@@ -40,7 +41,9 @@ using namespace ::vsql;
 using vts::vef::kColumnRefBytes;
 using vts::vef::kDocLengthBytes;
 using vts::vef::kMaxDocBytes;
+using vts::vef::decode_query_value;
 using vts::vef::key_doc_text;
+using vts::vef::QueryValue;
 
 // DOC(n): UTF-8 text of up to n bytes, kept in the extension's column store.
 struct DocParams {
@@ -162,23 +165,44 @@ int doc_compare(CustomArgWith<DocParams> a, CustomArgWith<DocParams> b) {
   return c < 0 ? -1 : (c > 0 ? 1 : 0);
 }
 
-// Both arguments are DOC values, which the server passes as they are
-// stored. The query is one too: for an index scan the server converts it to
-// the column's type, also for this call.
-void bm25_distance_impl(CustomArg doc, CustomArg query, RealResult out) {
+// The query as bytes: the text, a bm25_query() value, or either one as a
+// DOC value, which is what this call gets when the same call orders an index
+// scan (the server converts the scan's query to the column's type). A DOC
+// value starts with a zero column reference.
+bool query_bytes_text(Span<const unsigned char> bytes, std::string_view *text) {
+  const size_t prefix = kColumnRefBytes + kDocLengthBytes;
+  bool zero_ref = bytes.size() >= prefix;
+  for (size_t i = 0; zero_ref && i < kColumnRefBytes; i++) {
+    zero_ref = bytes.data()[i] == 0;
+  }
+  if (zero_ref) return key_doc_text(bytes.data(), bytes.size(), text);
+  *text = std::string_view(reinterpret_cast<const char *>(bytes.data()),
+                           bytes.size());
+  return true;
+}
+
+// The document is a DOC value, which the server passes as it is stored. Only
+// the ranked text of the query counts: a filter decides which rows the scan
+// returns, not their scores.
+void bm25_distance_impl(CustomArg doc, BinaryArg query, RealResult out) {
   if (doc.is_null() || query.is_null()) {
     out.set_null();
     return;
   }
   const auto dv = doc.value();
-  const auto qv = query.value();
   std::string_view doc_str;
-  std::string_view query_str;
-  if (!key_doc_text(dv.data(), dv.size(), &doc_str) ||
-      !key_doc_text(qv.data(), qv.size(), &query_str)) {
+  std::string_view value;
+  QueryValue parts;
+  if (!key_doc_text(dv.data(), dv.size(), &doc_str)) {
     out.error("bm25_distance: invalid DOC value");
     return;
   }
+  if (!query_bytes_text(query.value(), &value) ||
+      !decode_query_value(value, &parts)) {
+    out.error("bm25_distance: invalid query");
+    return;
+  }
+  const std::string_view query_str = parts.text;
   double score = 0.0;
   std::string error;
   try {
@@ -192,6 +216,20 @@ void bm25_distance_impl(CustomArg doc, CustomArg query, RealResult out) {
   }
   // Ascending distance is descending score.
   out.set(-score);
+}
+
+// bm25_query(text, filter): a ranked query with a Boolean filter, as one
+// value (vef/query_value.h). A NULL filter is no filter.
+void bm25_query_impl(StringArg text, StringArg filter, StringResult out) {
+  if (text.is_null()) {
+    out.set_null();
+    return;
+  }
+  if (filter.is_null()) {
+    out.set(text.value());
+    return;
+  }
+  out.set(vts::vef::encode_query_value(text.value(), filter.value()));
 }
 
 // Maintenance functions. An index is named by its id, "tablespace:root
@@ -247,7 +285,7 @@ static constexpr auto BM25_DISTANCE_FN =
     make_func<&bm25_distance_impl>("bm25_distance")
         .returns(REAL)
         .param(DOC)
-        .param(DOC)
+        .param(BINARY)
         .deterministic()
         .build();
 
@@ -328,6 +366,13 @@ VEF_GENERATE_ENTRY_POINTS(
     .with(INDEX_PROFILE)
     .type(DOC)
     .func(BM25_DISTANCE_FN)
+    .func(::vsql::make_func<&bm25_query_impl>("bm25_query")
+              .returns(::vsql::STRING)
+              .param(::vsql::STRING)
+              .param(::vsql::STRING)
+              .deterministic()
+              .max_result_length(kMaxDocBytes)
+              .build())
     .func(::vsql::make_func<&bm25_indexes_impl>("bm25_indexes")
               .returns(::vsql::STRING)
               .no_params()

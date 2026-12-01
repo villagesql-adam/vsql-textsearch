@@ -15,6 +15,7 @@
  */
 
 #include "index/text_index.h"
+#include "query/text_matcher.h"
 
 #include <gtest/gtest.h>
 
@@ -192,6 +193,90 @@ TEST_P(TextIndexTest, QueriesWithoutIndexedTermsFindNothing) {
   EXPECT_EQ(scan->doc_freq(0), 0u);
   EXPECT_EQ(scan->doc_freq(1), 1u);
   EXPECT_EQ(all_hits(*scan).size(), 1u);
+}
+
+TEST_P(TextIndexTest, FilterMatchesTheReferenceAndReadsOnlyForPhrases) {
+  const std::map<std::string, std::string> texts = {
+      {"a", "the quick brown fox jumps over the lazy dog"},
+      {"b", "a fox and a dog"},
+      {"c", "the lazy fox sleeps"},
+      {"d", "fox fox fox"},
+      {"e", "a brown dog jumps"},
+      {"f", "foxes jumping over dogs"},
+      {"g", "the dog is lazy, the fox is quick"},
+  };
+  for (const auto &[pk, text] : texts) commit_insert(pk, text);
+  std::string error;
+  const std::shared_ptr<const analysis::Analyzer> english =
+      analysis::Analyzer::create("english", &error);
+  ASSERT_NE(english, nullptr) << error;
+  const auto view = oracle_.read_view();
+
+  struct Case {
+    const char *filter;
+    bool has_phrase;
+  };
+  for (const Case &c : std::vector<Case>{{"dog", false},
+                                         {"!dog", false},
+                                         {"lazy & !quick", false},
+                                         {"(sleep | jump) & lazy", false},
+                                         {"jum*", false},
+                                         {"!(dog | lazy)", false},
+                                         {"\"lazy dog\"", true},
+                                         {"quick <2> fox", true},
+                                         {"dog & !\"lazy dog\"", true},
+                                         {"the", false}}) {
+    std::optional<query::TextMatcher> matcher =
+        query::TextMatcher::parse(english, c.filter, &error);
+    ASSERT_TRUE(matcher.has_value()) << c.filter << ": " << error;
+
+    // Expected: the unfiltered ranking, keeping the documents whose text
+    // matches.
+    std::vector<std::string> expected;
+    for (const Hit &h : search("fox dog", view.get())) {
+      if (matcher->matches(texts.at(h.pk))) expected.push_back(h.pk);
+    }
+
+    const KeyFilter verifier = [&](std::string_view key, bool *keep) {
+      *keep = matcher->matches(texts.at(std::string(key)));
+      return Status::ok();
+    };
+    const IndexStatus before = index_->status();
+    // Batches of one, so every rejected hit makes the scan compute another.
+    std::unique_ptr<Scan> scan = index_->scan("fox dog", view.get(), 1,
+                                              &matcher->query(), verifier);
+    std::vector<std::string> got;
+    for (const Hit &h : all_hits(*scan)) got.push_back(h.pk);
+    EXPECT_EQ(got, expected) << c.filter;
+
+    const FilterCounts &b = before.filter;
+    const FilterCounts a = index_->status().filter;
+    EXPECT_GT(a.candidates, b.candidates) << c.filter;
+    if (!c.has_phrase) {
+      EXPECT_EQ(a.verified, b.verified) << c.filter << ": read a document";
+    }
+  }
+}
+
+TEST_P(TextIndexTest, FilterVerifierErrorEndsTheScan) {
+  commit_insert("a", "the lazy dog");
+  std::string error;
+  const std::shared_ptr<const analysis::Analyzer> english =
+      analysis::Analyzer::create("english", &error);
+  std::optional<query::TextMatcher> matcher =
+      query::TextMatcher::parse(english, "\"lazy dog\"", &error);
+  ASSERT_TRUE(matcher.has_value()) << error;
+  const auto view = oracle_.read_view();
+  const KeyFilter fail = [](std::string_view, bool *) {
+    return Status::error("verifier failed");
+  };
+  std::unique_ptr<Scan> scan =
+      index_->scan("dog", view.get(), 100, &matcher->query(), fail);
+  Hit hit;
+  bool eof = false;
+  const Status s = scan->next(&hit, &eof);
+  EXPECT_FALSE(s.is_ok());
+  EXPECT_EQ(s.message(), "verifier failed");
 }
 
 TEST_P(TextIndexTest, DocumentsWithoutTermsCountInStatistics) {

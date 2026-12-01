@@ -30,6 +30,7 @@ target_compile_definitions(vts_analysis_tests PRIVATE
 add_executable(vts_query_tests
   query_test.cc
   reference_test.cc
+  text_matcher_test.cc
 )
 target_link_libraries(vts_query_tests PRIVATE vts_query GTest::gtest_main)
 

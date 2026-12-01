@@ -14,11 +14,11 @@ found
 # Empty
 SELECT JSON_REMOVE(bm25_status(@id), '$.id', '$.space') AS status;
 status
-{"b": 0.75, "k1": 1.2, "analyzer": "simple@1: unicode@1 | lowercase@1", "memtable": 0, "segments": [], "total_length": 0, "live_versions": 0, "memtable_docs": 1000, "segments_per_level": 2}
+{"b": 0.75, "k1": 1.2, "filter": {"verified": 0, "candidates": 0, "rejected_by_postings": 0, "rejected_by_verifier": 0}, "analyzer": "simple@1: unicode@1 | lowercase@1", "memtable": 0, "segments": [], "total_length": 0, "live_versions": 0, "memtable_docs": 1000, "segments_per_level": 2}
 # Ten documents in the memtable
 SELECT JSON_REMOVE(bm25_status(@id), '$.id', '$.space') AS status;
 status
-{"b": 0.75, "k1": 1.2, "analyzer": "simple@1: unicode@1 | lowercase@1", "memtable": 10, "segments": [], "total_length": 30, "live_versions": 10, "memtable_docs": 1000, "segments_per_level": 2}
+{"b": 0.75, "k1": 1.2, "filter": {"verified": 0, "candidates": 0, "rejected_by_postings": 0, "rejected_by_verifier": 0}, "analyzer": "simple@1: unicode@1 | lowercase@1", "memtable": 10, "segments": [], "total_length": 30, "live_versions": 10, "memtable_docs": 1000, "segments_per_level": 2}
 # bm25_spill() writes them to a segment and returns the new status
 SELECT JSON_EXTRACT(bm25_spill(@id), '$.memtable', '$.segments') AS spilled;
 spilled
@@ -66,7 +66,7 @@ JOIN information_schema.INNODB_TABLES AS t ON t.SPACE = j.space
 WHERE t.NAME = 'test/docs';
 SELECT JSON_REMOVE(bm25_status(@id), '$.id', '$.space') AS status;
 status
-{"b": 0.75, "k1": 1.2, "analyzer": "simple@1: unicode@1 | lowercase@1", "memtable": 0, "segments": [{"docs": 5, "live": 5, "level": 1}], "total_length": 15, "live_versions": 5, "memtable_docs": 1000, "segments_per_level": 2}
+{"b": 0.75, "k1": 1.2, "filter": {"verified": 0, "candidates": 0, "rejected_by_postings": 0, "rejected_by_verifier": 0}, "analyzer": "simple@1: unicode@1 | lowercase@1", "memtable": 0, "segments": [{"docs": 5, "live": 5, "level": 1}], "total_length": 15, "live_versions": 5, "memtable_docs": 1000, "segments_per_level": 2}
 DROP TABLE docs;
 # A dropped index is gone from the list
 SELECT JSON_LENGTH(bm25_indexes()) AS indexes;

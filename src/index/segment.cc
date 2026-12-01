@@ -433,6 +433,43 @@ Status Segment::lookup(std::string_view term, bool *found,
   return Status::ok();
 }
 
+Status Segment::lookup_prefix(
+    std::string_view prefix,
+    analysis::FunctionRef<void(std::string_view, const TermInfo &)> visit)
+    const {
+  // From the run that may hold the first term >= prefix, read runs until a
+  // term past the prefix's range.
+  auto it = std::upper_bound(
+      sparse_.begin(), sparse_.end(), prefix,
+      [](std::string_view t, const auto &e) { return t < e.first; });
+  if (it != sparse_.begin()) --it;
+  for (; it != sparse_.end(); ++it) {
+    const uint64_t from = it->second;
+    const uint64_t to =
+        std::next(it) == sparse_.end() ? sparse_offset_ : std::next(it)->second;
+    std::string run;
+    Status s = storage_->read(blob_, from, to - from, &run);
+    if (!s.is_ok()) return s;
+    bytes::Reader r(run);
+    while (!r.empty()) {
+      uint16_t len;
+      std::string_view t;
+      TermInfo e;
+      if (!r.u16(&len) || !r.bytes(len, &t) || !r.u64(&e.doc_freq) ||
+          !r.u32(&e.blocks) || !r.u64(&e.postings)) {
+        return corrupt("bad dictionary entry");
+      }
+      if (t.starts_with(prefix)) {
+        if (e.blocks == 0 || e.doc_freq == 0) return corrupt("empty postings");
+        visit(t, e);
+      } else if (t > prefix) {
+        return Status::ok();
+      }
+    }
+  }
+  return Status::ok();
+}
+
 // Postings of one term in a segment, read a block at a time. Positions in
 // the postings are local ids; doc() maps them to global ids.
 class SegmentCursor final : public scoring::PostingCursor {

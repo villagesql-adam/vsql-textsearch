@@ -127,6 +127,11 @@ class Segment : public std::enable_shared_from_this<Segment> {
   uint64_t live_length() const { return live_length_; }
 
   Status lookup(std::string_view term, bool *found, TermInfo *info) const;
+  // Calls visit for every term that starts with prefix, in term order.
+  Status lookup_prefix(
+      std::string_view prefix,
+      analysis::FunctionRef<void(std::string_view, const TermInfo &)> visit)
+      const;
 
   // A cursor over a term's postings, with global document ids. A read
   // error ends the cursor early and sets *error, which must outlive the

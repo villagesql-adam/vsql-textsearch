@@ -25,12 +25,15 @@
 #include <map>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "query/query.h"
+#include "query/text_matcher.h"
 #include "scoring/bm25.h"
+#include "vef/query_value.h"
 
 namespace vts::vef {
 namespace {
@@ -403,6 +406,31 @@ bool purge(StorageCtx *ctx, const Index &index, Segment::TrxRef trx_ref,
   return s.is_ok() ? false : fail(err, err_len, s);
 }
 
+// The verifier of a filtered scan: keeps a hit if its document's text, read
+// from the column store by its column reference, matches matcher. The scan
+// calls it only for hits postings cannot decide (phrases), and counts them.
+vix::KeyFilter doc_filter(const Index &index,
+                          std::shared_ptr<const query::TextMatcher> matcher) {
+  return [index, matcher](std::string_view key, bool *keep) {
+    IndexScanKey::KeyPartRef ref = 0;
+    if (!decode_ref(key, &ref)) {
+      return vix::Status::error("corrupt document key in the index");
+    }
+    std::vector<unsigned char> buffer(index.get_max_col_len(0));
+    KeyPartData data{buffer.data(), static_cast<uint32_t>(buffer.size())};
+    if (index.get_key_data(0, ref, &data)) {
+      return vix::Status::error(std::string("reading a document: ") +
+                                index.get_error());
+    }
+    std::string_view text;
+    if (!key_doc_text(data.data, data.length, &text)) {
+      return vix::Status::error("invalid DOC value in the column store");
+    }
+    *keep = matcher->matches(text);
+    return vix::Status::ok();
+  };
+}
+
 bool begin(StorageCtx *ctx, const Index &index, MtrCtx::Ref /*mctx*/,
            const IndexScanDesc &scan_desc, Index::Cursor *cursor, bool *eof,
            char *err, uint32_t err_len) {
@@ -428,12 +456,24 @@ bool begin(StorageCtx *ctx, const Index &index, MtrCtx::Ref /*mctx*/,
   std::unique_ptr<Cursor> c(new (std::nothrow) Cursor(index, bi));
   if (c == nullptr) return fail(err, err_len, "out of memory");
   // The server converts the query to the column's type, DOC.
-  std::string_view query;
-  if (!key_doc_text(key[0].data, key[0].length, &query)) {
-    return fail(err, err_len, "invalid DOC value in the scan key");
+  std::string_view value;
+  QueryValue parts;
+  if (!key_doc_text(key[0].data, key[0].length, &value) ||
+      !decode_query_value(value, &parts)) {
+    return fail(err, err_len, "invalid query in the scan key");
   }
-  c->query = std::string(query);
+  c->query = std::string(parts.text);
   c->locking = scan_desc.needs_trx_ref();
+  // The filter: decided from postings in the scan, and for what postings
+  // cannot decide (phrases), checked against the document's text.
+  std::shared_ptr<const query::TextMatcher> matcher;
+  if (parts.filter) {
+    std::string error;
+    std::optional<query::TextMatcher> parsed =
+        query::TextMatcher::parse(bi->analyzer, *parts.filter, &error);
+    if (!parsed) return fail(err, err_len, "filter: %s", error.c_str());
+    matcher = std::make_shared<const query::TextMatcher>(std::move(*parsed));
+  }
 
   // An exact limit is all the server reads. Otherwise rows past the limit
   // may be filtered out, so start larger; the scan computes more as needed.
@@ -446,7 +486,10 @@ bool begin(StorageCtx *ctx, const Index &index, MtrCtx::Ref /*mctx*/,
   } else {
     batch = std::min(std::max(limit, kDefaultBatch), kMaxBatch);
   }
-  c->scan = bi->text->scan(c->query, scan_desc.read_view(), c->oracle, batch);
+  c->scan = bi->text->scan(
+      c->query, scan_desc.read_view(), c->oracle, batch,
+      matcher ? &matcher->query() : nullptr,
+      matcher ? doc_filter(index, matcher) : vix::KeyFilter{});
 
   ScoringEntry entry;
   entry.id = tl_next_scoring_id++;
@@ -627,7 +670,13 @@ std::string status_json(const std::string &id, const Bm25Index &bi) {
            ", \"docs\": " + std::to_string(st.segments[i].docs) +
            ", \"live\": " + std::to_string(st.segments[i].live_docs) + "}";
   }
-  out += "]}";
+  out += "], \"filter\": {\"candidates\": " +
+         std::to_string(st.filter.candidates) +
+         ", \"rejected_by_postings\": " +
+         std::to_string(st.filter.rejected_by_postings) +
+         ", \"verified\": " + std::to_string(st.filter.verified) +
+         ", \"rejected_by_verifier\": " +
+         std::to_string(st.filter.rejected_by_verifier) + "}}";
   return out;
 }
 

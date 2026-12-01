@@ -4,6 +4,7 @@
 add_library(vts_query STATIC
   query.cc
   reference.cc
+  text_matcher.cc
 )
 
 target_include_directories(vts_query PUBLIC ${PROJECT_SOURCE_DIR}/src)

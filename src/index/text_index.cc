@@ -21,6 +21,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <set>
 #include <utility>
 
 #include "scoring/concat_cursor.h"
@@ -63,15 +64,52 @@ Status Scan::refill() {
     terms.push_back(scoring::ScoringTerm{cursors.back().get(), &scorers_[i]});
   }
 
+  // One cursor per term a filter leaf stands for. Candidates come in
+  // ascending order, so the cursors only move forward.
+  std::vector<std::vector<std::unique_ptr<scoring::PostingCursor>>> leaves(
+      filter_leaves_.size());
+  for (size_t l = 0; l < filter_leaves_.size(); l++) {
+    for (const TermSources &t : filter_leaves_[l].terms) {
+      for (const auto &[segment, info] : t.segments) {
+        leaves[l].push_back(segment->cursor(info, &error));
+      }
+      if (t.memtable != nullptr) leaves[l].push_back(t.memtable->cursor());
+    }
+  }
+  const std::function<bool(size_t, DocId)> contains = [&leaves](size_t leaf,
+                                                                DocId doc) {
+    bool found = false;
+    for (const auto &c : leaves[leaf]) {
+      if (c->doc() < doc) c->advance(doc);
+      if (c->doc() == doc) found = true;
+    }
+    return found;
+  };
+  to_verify_.clear();
+
   // Visibility reads each document's current state. Skipping what earlier
   // batches returned makes each batch the next best hits: the scores are
-  // fixed for the whole scan.
+  // fixed for the whole scan. The filter is decided before scoring.
   {
     std::shared_lock lock(index_->mutex_);
-    const scoring::DocFilter accept = [this](DocId doc) {
+    const scoring::DocFilter accept = [&](DocId doc) {
       if (returned_.contains(doc)) return false;
       const DocMeta *meta = index_->meta(doc);
-      return meta != nullptr && visible(*meta);
+      if (meta == nullptr || !visible(*meta)) return false;
+      if (!filter_) return true;
+      index_->filter_candidates_.fetch_add(1, std::memory_order_relaxed);
+      switch (decide(*filter_, doc, contains)) {
+        case Decision::kNo:
+          index_->filter_rejected_by_postings_.fetch_add(
+              1, std::memory_order_relaxed);
+          return false;
+        case Decision::kCheck:
+          to_verify_.insert(doc);
+          return true;
+        case Decision::kYes:
+          return true;
+      }
+      return true;
     };
     hits_ = scoring::top_k_block_max_wand(terms, batch_, accept);
   }
@@ -80,6 +118,51 @@ Status Scan::refill() {
   exhausted_ = hits_.size() < batch_;
   for (const scoring::ScoredDoc &h : hits_) returned_.insert(h.doc);
   return Status::ok();
+}
+
+Scan::Decision Scan::decide(
+    const FilterNode &node, DocId doc,
+    const std::function<bool(size_t, DocId)> &contains) const {
+  // Three-valued, kCheck when postings cannot tell. A leaf's cursors move
+  // only when it is asked about, so skipping a leaf for one document is
+  // safe.
+  using Kind = query::Node::Kind;
+  switch (node.kind) {
+    case Kind::kTerm:
+      return contains(node.leaf, doc) ? Decision::kYes : Decision::kNo;
+    case Kind::kPhrase:
+      // Postings have no positions: all the words present is as far as
+      // they go.
+      for (size_t leaf : node.phrase_leaves) {
+        if (!contains(leaf, doc)) return Decision::kNo;
+      }
+      return Decision::kCheck;
+    case Kind::kAnd: {
+      Decision out = Decision::kYes;
+      for (const FilterNode &child : node.children) {
+        const Decision d = decide(child, doc, contains);
+        if (d == Decision::kNo) return Decision::kNo;
+        if (d == Decision::kCheck) out = Decision::kCheck;
+      }
+      return out;
+    }
+    case Kind::kOr: {
+      Decision out = Decision::kNo;
+      for (const FilterNode &child : node.children) {
+        const Decision d = decide(child, doc, contains);
+        if (d == Decision::kYes) return Decision::kYes;
+        if (d == Decision::kCheck) out = Decision::kCheck;
+      }
+      return out;
+    }
+    case Kind::kNot: {
+      const Decision d = decide(node.children.front(), doc, contains);
+      if (d == Decision::kYes) return Decision::kNo;
+      if (d == Decision::kNo) return Decision::kYes;
+      return Decision::kCheck;
+    }
+  }
+  return Decision::kCheck;
 }
 
 Status Scan::next(Hit *hit, bool *eof) {
@@ -102,6 +185,17 @@ Status Scan::next(Hit *hit, bool *eof) {
     // A hit that died and was merged away since this batch was computed is
     // gone for every reader.
     if (!found) continue;
+    if (verifier_ && to_verify_.contains(h.doc)) {
+      index_->filter_verified_.fetch_add(1, std::memory_order_relaxed);
+      bool keep = false;
+      s = verifier_(out.pk, &keep);
+      if (!s.is_ok()) return s;
+      if (!keep) {
+        index_->filter_rejected_by_verifier_.fetch_add(
+            1, std::memory_order_relaxed);
+        continue;
+      }
+    }
     *hit = std::move(out);
     return Status::ok();
   }
@@ -673,47 +767,137 @@ uint64_t TextIndex::doc_freq_locked(std::string_view term) const {
   return df;
 }
 
+Status TextIndex::term_sources_locked(std::string_view term,
+                                      Scan::TermSources *out,
+                                      uint64_t *df) const {
+  *df = 0;
+  for (const auto &segment : segments_) {
+    bool found;
+    TermInfo info;
+    Status s = segment->lookup(term, &found, &info);
+    if (!s.is_ok()) return s;
+    if (!found) continue;
+    *df += info.doc_freq;
+    out->segments.emplace_back(segment, info);
+  }
+  const auto it = term_ids_.find(std::string(term));
+  if (it != term_ids_.end()) {
+    const TermState &state = terms_[it->second];
+    *df += state.live_doc_freq;
+    std::vector<scoring::Posting> postings;
+    postings.reserve(state.live_doc_freq);
+    for (const TermState::Entry &e : state.postings) {
+      const DocMeta &m = mem_docs_[e.doc - mem_base_].meta;
+      if (m.dead) continue;
+      postings.push_back(
+          scoring::Posting{e.doc, e.tf, scoring::encode_length(m.length)});
+    }
+    if (!postings.empty()) {
+      out->memtable =
+          std::make_unique<scoring::MemoryPostings>(std::move(postings));
+    }
+  }
+  return Status::ok();
+}
+
+Status TextIndex::filter_leaf_locked(const std::string &term, bool prefix,
+                                     Scan::FilterLeaf *out) const {
+  uint64_t df;
+  if (!prefix) {
+    Scan::TermSources sources;
+    Status s = term_sources_locked(term, &sources, &df);
+    if (!s.is_ok()) return s;
+    out->terms.push_back(std::move(sources));
+    return Status::ok();
+  }
+  // Every term with the prefix, from the segments' dictionaries and the
+  // memtable.
+  std::set<std::string, std::less<>> terms;
+  for (const auto &segment : segments_) {
+    Status s = segment->lookup_prefix(
+        term, [&](std::string_view t, const TermInfo &) {
+          terms.emplace(t);
+        });
+    if (!s.is_ok()) return s;
+  }
+  for (const auto &[t, id] : term_ids_) {
+    if (t.starts_with(term)) terms.insert(t);
+  }
+  for (const std::string &t : terms) {
+    Scan::TermSources sources;
+    Status s = term_sources_locked(t, &sources, &df);
+    if (!s.is_ok()) return s;
+    out->terms.push_back(std::move(sources));
+  }
+  return Status::ok();
+}
+
+Status TextIndex::compile_filter_locked(const query::Node &node, Scan *scan,
+                                        Scan::FilterNode *out) const {
+  out->kind = node.kind;
+  switch (node.kind) {
+    case query::Node::Kind::kTerm: {
+      out->leaf = scan->filter_leaves_.size();
+      scan->filter_leaves_.emplace_back();
+      return filter_leaf_locked(node.term, node.prefix,
+                                &scan->filter_leaves_.back());
+    }
+    case query::Node::Kind::kPhrase:
+      for (const query::PhraseTerm &pt : node.phrase) {
+        out->phrase_leaves.push_back(scan->filter_leaves_.size());
+        scan->filter_leaves_.emplace_back();
+        Status s = filter_leaf_locked(pt.term, pt.prefix,
+                                      &scan->filter_leaves_.back());
+        if (!s.is_ok()) return s;
+      }
+      return Status::ok();
+    case query::Node::Kind::kAnd:
+    case query::Node::Kind::kOr:
+    case query::Node::Kind::kNot:
+      for (const query::Node &child : node.children) {
+        out->children.emplace_back();
+        Status s = compile_filter_locked(child, scan, &out->children.back());
+        if (!s.is_ok()) return s;
+      }
+      return Status::ok();
+  }
+  return Status::error("unknown filter node");
+}
+
 std::unique_ptr<Scan> TextIndex::scan(std::string_view query_text,
                                       ReadView read_view,
-                                      const TrxOracle &oracle,
-                                      size_t batch) const {
-  std::unique_ptr<Scan> scan(
-      new Scan(this, &oracle, read_view, std::max<size_t>(batch, 1)));
+                                      const TrxOracle &oracle, size_t batch,
+                                      const query::BooleanQuery *filter,
+                                      KeyFilter verifier) const {
+  std::unique_ptr<Scan> scan(new Scan(this, &oracle, read_view,
+                                      std::max<size_t>(batch, 1),
+                                      std::move(verifier)));
   scan->terms_ = query::ranked_terms(*analyzer_, query_text);
 
   std::shared_lock lock(mutex_);
   scan->stats_ = scoring::CollectionStats{live_docs_, live_length_};
-  for (const query::QueryTerm &qt : scan->terms_) {
-    Scan::TermSources sources;
-    uint64_t df = 0;
-    for (const auto &segment : segments_) {
-      bool found;
-      TermInfo info;
-      Status s = segment->lookup(qt.term, &found, &info);
+  if (filter != nullptr) {
+    scan->filter_.emplace();
+    if (filter->empty()) {
+      // No terms left (only stopwords): an OR of nothing, which matches
+      // nothing.
+      scan->filter_->kind = query::Node::Kind::kOr;
+    } else {
+      Status s = compile_filter_locked(filter->root(), scan.get(),
+                                       &*scan->filter_);
       if (!s.is_ok()) {
         scan->init_error_ = s;
         return scan;
       }
-      if (!found) continue;
-      df += info.doc_freq;
-      sources.segments.emplace_back(segment, info);
     }
-    const auto it = term_ids_.find(qt.term);
-    if (it != term_ids_.end()) {
-      const TermState &term = terms_[it->second];
-      df += term.live_doc_freq;
-      std::vector<scoring::Posting> postings;
-      postings.reserve(term.live_doc_freq);
-      for (const TermState::Entry &e : term.postings) {
-        const DocMeta &m = mem_docs_[e.doc - mem_base_].meta;
-        if (m.dead) continue;
-        postings.push_back(
-            scoring::Posting{e.doc, e.tf, scoring::encode_length(m.length)});
-      }
-      if (!postings.empty()) {
-        sources.memtable =
-            std::make_unique<scoring::MemoryPostings>(std::move(postings));
-      }
+  }
+  for (const query::QueryTerm &qt : scan->terms_) {
+    Scan::TermSources sources;
+    uint64_t df = 0;
+    Status s = term_sources_locked(qt.term, &sources, &df);
+    if (!s.is_ok()) {
+      scan->init_error_ = s;
+      return scan;
     }
     scan->doc_freq_.push_back(df);
     if (sources.segments.empty() && sources.memtable == nullptr) continue;
@@ -766,7 +950,13 @@ size_t TextIndex::segment_count() const {
 
 IndexStatus TextIndex::status() const {
   std::shared_lock lock(mutex_);
-  IndexStatus out{mem_docs_.size(), live_docs_, live_length_, {}};
+  IndexStatus out{mem_docs_.size(), live_docs_, live_length_, {}, {}};
+  out.filter.candidates = filter_candidates_.load(std::memory_order_relaxed);
+  out.filter.rejected_by_postings =
+      filter_rejected_by_postings_.load(std::memory_order_relaxed);
+  out.filter.verified = filter_verified_.load(std::memory_order_relaxed);
+  out.filter.rejected_by_verifier =
+      filter_rejected_by_verifier_.load(std::memory_order_relaxed);
   for (size_t i = 0; i < segments_.size(); i++) {
     out.segments.push_back(SegmentStatus{manifest_.segments[i].level,
                                          segments_[i]->docs(),
