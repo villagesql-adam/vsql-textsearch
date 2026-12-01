@@ -1,0 +1,55 @@
+INSTALL EXTENSION vsql_textsearch;
+SELECT @@innodb_redo_log_capacity AS redo_log_capacity;
+redo_log_capacity
+10485760
+SET SESSION cte_max_recursion_depth = 10000;
+SET SESSION group_concat_max_len = 100000;
+CREATE TABLE seq (n INT PRIMARY KEY);
+INSERT INTO seq
+WITH RECURSIVE s (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 8000)
+SELECT n FROM s;
+CREATE TABLE src (id INT PRIMARY KEY, body VARCHAR(3000));
+INSERT INTO src
+SELECT d.n, GROUP_CONCAT(CONCAT('w', (d.n * 31 + w.n * 17) % 20000)
+ORDER BY w.n SEPARATOR ' ')
+FROM seq AS d JOIN seq AS w ON w.n <= 150
+GROUP BY d.n;
+SELECT COUNT(*), MIN(LENGTH(body)), MAX(LENGTH(body)) FROM src;
+COUNT(*)	MIN(LENGTH(body))	MAX(LENGTH(body))
+8000	833	1049
+CREATE TABLE docs (id INT PRIMARY KEY, body DOC(3000));
+CREATE INDEX idx_body ON docs (body) USING EXTENDED(vsql_textsearch.bm25)
+WITH (analyzer = 'simple', memtable_docs = 500, segments_per_level = 4);
+# The bulk load, in INSERTs of 50 rows as the SQL check does
+SELECT COUNT(*) FROM docs;
+COUNT(*)
+8000
+SELECT j.id INTO @id
+FROM JSON_TABLE(bm25_indexes(), '$[*]'
+                COLUMNS (id VARCHAR(64) PATH '$.id',
+space BIGINT PATH '$.space')) AS j
+JOIN information_schema.INNODB_TABLES AS t ON t.SPACE = j.space
+WHERE t.NAME = 'test/docs';
+# Expected: an empty memtable and one level-2 segment of 8000 documents
+SELECT JSON_EXTRACT(bm25_status(@id), '$.memtable', '$.segments') AS status;
+status
+[0, [{"docs": 8000, "live": 8000, "level": 2}]]
+# The index finds the documents holding a word, as REGEXP does
+SELECT COUNT(*) AS expected FROM src WHERE body REGEXP '(^| )w1234( |$)';
+expected
+61
+SELECT COUNT(*) AS found FROM (
+SELECT id FROM docs ORDER BY bm25_distance(body, 'w1234') LIMIT 10000) AS r;
+found
+61
+SELECT COUNT(*) AS expected FROM src WHERE body REGEXP '(^| )w17( |$)';
+expected
+58
+SELECT COUNT(*) AS found FROM (
+SELECT id FROM docs ORDER BY bm25_distance(body, 'w17') LIMIT 10000) AS r;
+found
+58
+DROP TABLE docs;
+DROP TABLE src;
+DROP TABLE seq;
+UNINSTALL EXTENSION vsql_textsearch;

@@ -1,0 +1,75 @@
+INSTALL EXTENSION vsql_textsearch;
+CREATE TABLE docs (id INT PRIMARY KEY, body DOC(3000));
+CREATE INDEX idx_body ON docs (body) USING EXTENDED(vsql_textsearch.bm25)
+WITH (analyzer = 'simple', memtable_docs = 1000, segments_per_level = 2);
+SELECT j.id INTO @id
+FROM JSON_TABLE(bm25_indexes(), '$[*]'
+                  COLUMNS (id VARCHAR(64) PATH '$.id',
+space BIGINT PATH '$.space')) AS j
+JOIN information_schema.INNODB_TABLES AS t ON t.SPACE = j.space
+WHERE t.NAME = 'test/docs';
+SELECT @id IS NOT NULL AS found;
+found
+1
+# Empty
+SELECT JSON_REMOVE(bm25_status(@id), '$.id', '$.space') AS status;
+status
+{"b": 0.75, "k1": 1.2, "analyzer": "simple@1: unicode@1 | lowercase@1", "memtable": 0, "segments": [], "total_length": 0, "live_versions": 0, "memtable_docs": 1000, "segments_per_level": 2}
+# Ten documents in the memtable
+SELECT JSON_REMOVE(bm25_status(@id), '$.id', '$.space') AS status;
+status
+{"b": 0.75, "k1": 1.2, "analyzer": "simple@1: unicode@1 | lowercase@1", "memtable": 10, "segments": [], "total_length": 30, "live_versions": 10, "memtable_docs": 1000, "segments_per_level": 2}
+# bm25_spill() writes them to a segment and returns the new status
+SELECT JSON_EXTRACT(bm25_spill(@id), '$.memtable', '$.segments') AS spilled;
+spilled
+[0, [{"docs": 10, "live": 10, "level": 0}]]
+# A second level-0 segment merges with the first into one at level 1
+SELECT JSON_EXTRACT(bm25_spill(@id), '$.segments') AS segments;
+segments
+[{"docs": 20, "live": 20, "level": 1}]
+# Deleted documents stay in the segment until a merge rewrites it
+DELETE FROM docs WHERE id > 5;
+SELECT JSON_EXTRACT(bm25_status(@id), '$.live_versions', '$.segments')
+AS before_merge;
+before_merge
+[5, [{"docs": 20, "live": 5, "level": 1}]]
+SELECT JSON_EXTRACT(bm25_merge(@id), '$.live_versions', '$.segments')
+AS after_merge;
+after_merge
+[5, [{"docs": 5, "live": 5, "level": 1}]]
+# The index still answers. Expected: 1 .. 5
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+id
+1
+2
+3
+4
+5
+# Unknown ids and NULL
+SELECT bm25_status('0:0');
+ERROR HY000: VDF error in function 'bm25_status': no loaded bm25 index with id '0:0' (see bm25_indexes())
+SELECT bm25_spill('not an id');
+ERROR HY000: VDF error in function 'bm25_spill': no loaded bm25 index with id 'not an id' (see bm25_indexes())
+SELECT bm25_status(NULL) AS status;
+status
+NULL
+# The settings given to CREATE INDEX hold after a restart
+# restart
+SELECT COUNT(*) FROM docs;
+COUNT(*)
+5
+SELECT j.id INTO @id
+FROM JSON_TABLE(bm25_indexes(), '$[*]'
+                  COLUMNS (id VARCHAR(64) PATH '$.id',
+space BIGINT PATH '$.space')) AS j
+JOIN information_schema.INNODB_TABLES AS t ON t.SPACE = j.space
+WHERE t.NAME = 'test/docs';
+SELECT JSON_REMOVE(bm25_status(@id), '$.id', '$.space') AS status;
+status
+{"b": 0.75, "k1": 1.2, "analyzer": "simple@1: unicode@1 | lowercase@1", "memtable": 0, "segments": [{"docs": 5, "live": 5, "level": 1}], "total_length": 15, "live_versions": 5, "memtable_docs": 1000, "segments_per_level": 2}
+DROP TABLE docs;
+# A dropped index is gone from the list
+SELECT JSON_LENGTH(bm25_indexes()) AS indexes;
+indexes
+0
+UNINSTALL EXTENSION vsql_textsearch;

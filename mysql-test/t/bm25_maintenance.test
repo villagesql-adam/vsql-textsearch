@@ -1,0 +1,81 @@
+# bm25 maintenance functions: bm25_indexes(), bm25_status(), bm25_spill()
+# and bm25_merge(), and index settings kept across a restart.
+
+INSTALL EXTENSION vsql_textsearch;
+
+CREATE TABLE docs (id INT PRIMARY KEY, body DOC(3000));
+CREATE INDEX idx_body ON docs (body) USING EXTENDED(vsql_textsearch.bm25)
+  WITH (analyzer = 'simple', memtable_docs = 1000, segments_per_level = 2);
+
+# An index's id is "tablespace:root page"; the tablespace is the table's.
+let $find_id =
+  SELECT j.id INTO @id
+  FROM JSON_TABLE(bm25_indexes(), '$[*]'
+                  COLUMNS (id VARCHAR(64) PATH '$.id',
+                           space BIGINT PATH '$.space')) AS j
+  JOIN information_schema.INNODB_TABLES AS t ON t.SPACE = j.space
+  WHERE t.NAME = 'test/docs';
+eval $find_id;
+SELECT @id IS NOT NULL AS found;
+
+# The status without the id and tablespace, which differ between runs.
+let $status = SELECT JSON_REMOVE(bm25_status(@id), '$.id', '$.space') AS status;
+
+--echo # Empty
+eval $status;
+
+--disable_query_log
+let $i = 1;
+while ($i <= 10) {
+  eval INSERT INTO docs VALUES ($i, 'fox number $i');
+  inc $i;
+}
+--enable_query_log
+--echo # Ten documents in the memtable
+eval $status;
+
+--echo # bm25_spill() writes them to a segment and returns the new status
+SELECT JSON_EXTRACT(bm25_spill(@id), '$.memtable', '$.segments') AS spilled;
+
+--disable_query_log
+let $i = 11;
+while ($i <= 20) {
+  eval INSERT INTO docs VALUES ($i, 'fox number $i');
+  inc $i;
+}
+--enable_query_log
+--echo # A second level-0 segment merges with the first into one at level 1
+SELECT JSON_EXTRACT(bm25_spill(@id), '$.segments') AS segments;
+
+--echo # Deleted documents stay in the segment until a merge rewrites it
+DELETE FROM docs WHERE id > 5;
+# Purge reaches the index some time after the DELETE commits.
+let $wait_condition =
+  SELECT JSON_EXTRACT(bm25_status(@id), '$.live_versions') = 5;
+--source include/wait_condition.inc
+SELECT JSON_EXTRACT(bm25_status(@id), '$.live_versions', '$.segments')
+  AS before_merge;
+SELECT JSON_EXTRACT(bm25_merge(@id), '$.live_versions', '$.segments')
+  AS after_merge;
+
+--echo # The index still answers. Expected: 1 .. 5
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+
+--echo # Unknown ids and NULL
+--error 3200
+SELECT bm25_status('0:0');
+--error 3200
+SELECT bm25_spill('not an id');
+SELECT bm25_status(NULL) AS status;
+
+--echo # The settings given to CREATE INDEX hold after a restart
+--source include/restart_mysqld.inc
+SELECT COUNT(*) FROM docs;
+eval $find_id;
+eval $status;
+
+DROP TABLE docs;
+--echo # A dropped index is gone from the list
+SELECT JSON_LENGTH(bm25_indexes()) AS indexes;
+
+UNINSTALL EXTENSION vsql_textsearch;

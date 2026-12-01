@@ -1,0 +1,136 @@
+# vsql_textsearch
+
+BM25 full-text search for VillageSQL, as a VEF extension.
+
+## Status
+
+The indexing and the text analysis are meant to be complete:
+
+- Analysis: the `english` analyzer produces the same terms as Lucene's
+  English analyzer, and ranking is the same as Lucene's BM25 (checked on
+  the BEIR SciFact and NFCorpus datasets, see "Relevance check").
+- The index: segments and merging, transactions and MVCC, rollback, purge,
+  restart and crash recovery.
+
+The column type and the SQL surface are work in progress:
+
+- Text is indexed only in a `DOC(n)` column, a type of this extension, of
+  at most 12000 bytes. VARCHAR and TEXT columns are not supported yet.
+- A search is `ORDER BY bm25_distance(column, 'query') LIMIT n`, served by
+  the index. There is no other search syntax, and `bm25_distance` works
+  only in a query the index serves.
+- Creating an index on a table that already has rows is not tested yet;
+  every test creates it on an empty table.
+
+All of this may change without notice, including the stored format.
+
+```sql
+CREATE TABLE docs (id INT PRIMARY KEY, body DOC(4000));
+CREATE INDEX idx_body ON docs (body) USING EXTENDED(vsql_textsearch.bm25)
+  WITH (analyzer = 'english', k1 = 1.2, b = 0.75,
+        memtable_docs = 10000, segments_per_level = 8);
+SELECT id, bm25_distance(body, 'lazy fox') AS d
+FROM docs ORDER BY bm25_distance(body, 'lazy fox') LIMIT 10;
+```
+
+`memtable_docs` is how many row versions the in-memory part holds before
+it is written out as a segment; `segments_per_level` (default 8) is how
+many segments of one size merge into the next size.
+
+`bm25_distance` is the negated BM25 score, so the best match comes first in
+ascending order. It is computed with the statistics of an index scan of the
+same query, so it only works in a query that the index serves.
+
+`DOC(n)` is text of up to `n` bytes of UTF-8, `n` from 1 to 12000. The
+extension keeps DOC values in its own column store, in fixed-size records
+of `n + 2` bytes, and the row holds a reference to the value. Choose `n`
+near the longest expected document: every value takes the full record.
+
+The bm25 index keys its documents by those column references (the server
+maps a reference to its row) and keeps no copy of the text. The column
+store is the one vsql-vector uses for SVECTOR.
+
+## Maintenance
+
+```sql
+SELECT bm25_indexes();          -- status of every loaded bm25 index (JSON)
+SELECT bm25_status('23:4');     -- one index, by id
+SELECT bm25_spill('23:4');      -- memtable to a segment, then merge
+SELECT bm25_merge('23:4');      -- merge as the policy asks
+```
+
+An index's id is `tablespace:root page`; the tablespace is the table's
+`INFORMATION_SCHEMA.INNODB_TABLES.SPACE`. An index is listed once its table
+has been opened since the server started.
+
+## Building
+
+The analysis, query, scoring and index libraries and their unit tests need
+no server:
+
+```bash
+cmake -S . -B build
+cmake --build build -j
+ctest --test-dir build
+```
+
+The extension needs the VillageSQL SDK (a server build tree or an installed
+SDK, found as in other VEF extensions) and uses the preview index and
+storage capabilities:
+
+```bash
+cmake -S . -B build -DVTS_BUILD_EXTENSION=ON -DVillageSQL_BUILD_DIR=$BUILD_HOME
+cmake --build build -j
+```
+
+## Relevance check
+
+`tools/` checks ranking against other BM25 implementations on BEIR
+datasets, without the server. A dataset directory holds `corpus.jsonl`,
+`queries.jsonl` and `qrels/test.tsv`.
+
+```bash
+build/tools/vts_beir_eval --dataset DIR --run run.txt --remove-query --dump dump/
+python3 tools/trec_eval.py DIR/qrels/test.tsv run.txt      # nDCG@10, R@100, R@1000
+python3 tools/bm25_reference.py dump/ run.txt --remove-query  # same hits and scores?
+```
+
+The defaults (`lucene_english` analyzer, k1 0.9, b 0.4, title + "\n" + text)
+match Anserini's BEIR "flat" BM25 regressions. `lucene_english` produces the
+same terms as Lucene 10.5's StandardTokenizer + EnglishPossessiveFilter +
+LowerCaseFilter + StopFilter + PorterStemFilter for every document of SciFact
+and NFCorpus, and the runs rank every query's hits in the same order as
+Lucene's BM25Similarity:
+
+| | nDCG@10 | R@100 | R@1000 |
+|---|---|---|---|
+| SciFact (Anserini 0.6789 / 0.9253 / 0.9767) | 0.6789 | 0.9253 | 0.9767 |
+| NFCorpus (Anserini 0.3218 / 0.2457 / 0.3704) | 0.3206 | 0.2457 | 0.3704 |
+
+On NFCorpus, Lucene's own run gives 0.3206 too. Anserini rounds scores to
+four decimals and breaks the resulting ties in index order before trec_eval
+sees them; with that applied, both give 0.3217.
+
+`tools/sql_check.py` checks the server end to end on the same data: it loads
+the documents that fit in `--max-bytes` (default 3000) into a
+`DOC(max-bytes)` column with a bm25 index, runs the test queries through
+`ORDER BY bm25_distance(...) LIMIT 1000` with the score in the select list,
+and compares ids, order and scores with a `vts_beir_eval --max-bytes 3000`
+run. Identical on SciFact (5112 documents, 293763 hits) and NFCorpus (3600
+documents, 129890 hits), on a server started with
+`--innodb-redo-log-capacity=2G`. Use a larger redo log than MTR's 10M default
+for loads like these (see villagesql-server#1685).
+
+## MTR tests
+
+Install the extension into the server build (`cmake --install build`, with
+the build configured against that server), then from the server build
+directory:
+
+```bash
+./mysql-test/mysql-test-run.pl --suite=/path/to/vsql-textsearch/mysql-test
+```
+
+To test a build that is not installed, add
+`--mysqld=--veb-dir=/path/to/dir-holding-vsql_textsearch.veb`. The suite
+turns on `vsql_allow_preview_extensions` (`mysql-test/t/suite.opt`).

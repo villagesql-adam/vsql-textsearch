@@ -1,0 +1,162 @@
+# bm25 index with a two-document memtable that merges every two segments
+# at a level, so that nearly every row version is in a segment and merges
+# run all the time: DML, rollback, MVCC and locking reads on segment
+# documents, and restart and crash recovery with many segments.
+
+INSTALL EXTENSION vsql_textsearch;
+
+CREATE TABLE docs (id INT PRIMARY KEY, body DOC(3000));
+CREATE INDEX idx_body ON docs (body) USING EXTENDED(vsql_textsearch.bm25)
+  WITH (memtable_docs = 2, segments_per_level = 2);
+SHOW CREATE TABLE docs;
+
+INSERT INTO docs VALUES
+  (1, 'The quick brown fox jumps over the lazy dog'),
+  (2, 'A fox, a fox, and another fox'),
+  (3, 'Lazy dogs sleep all day'),
+  (4, 'Foxes are quick'),
+  (5, 'Nothing to see here');
+
+--echo # Expected: 2, 4, 1
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+--echo # Expected: 1 first, then 3, 2, 4
+SELECT id FROM docs ORDER BY bm25_distance(body, 'lazy fox') LIMIT 10;
+--echo # Rows read from segments carry their text
+SELECT id, body FROM docs ORDER BY bm25_distance(body, 'dog') LIMIT 10;
+
+--echo #
+--echo # DML on segment documents
+--echo #
+
+UPDATE docs SET body = 'no animals at all' WHERE id = 2;
+DELETE FROM docs WHERE id = 4;
+INSERT INTO docs VALUES (7, 'fox');
+--echo # Expected: 7, 1
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+UPDATE docs SET id = 8 WHERE id = 7;
+--echo # Expected: 8, 1
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+
+--echo #
+--echo # Rollback, including a row changed several times
+--echo #
+
+BEGIN;
+INSERT INTO docs VALUES (9, 'fox fox fox');
+DELETE FROM docs WHERE id = 8;
+UPDATE docs SET body = 'whale' WHERE id = 1;
+UPDATE docs SET body = 'The quick brown fox jumps over the lazy dog' WHERE id = 1;
+UPDATE docs SET body = 'frog' WHERE id = 1;
+--echo # Own changes. Expected: 9
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+ROLLBACK;
+--echo # Expected: 8, 1
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+--echo # Expected: nothing
+SELECT id FROM docs ORDER BY bm25_distance(body, 'whale frog') LIMIT 10;
+
+--echo #
+--echo # MVCC across spills
+--echo #
+
+--connect (con1, localhost, root,,)
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+--connection default
+UPDATE docs SET body = 'no fox here' WHERE id = 8;
+INSERT INTO docs VALUES (10, 'a fox, a fox'), (11, 'x'), (12, 'y');
+DELETE FROM docs WHERE id = 1;
+--connection con1
+--echo # Snapshot. Expected: 8, 1
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+COMMIT;
+--echo # After the snapshot. Expected: 10, 8
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+--disconnect con1
+--source include/wait_until_disconnected.inc
+--connection default
+
+--echo #
+--echo # Locking read while another transaction changes a segment row
+--echo #
+
+CREATE TABLE tl (id INT PRIMARY KEY, body DOC(3000));
+CREATE INDEX idx_tl ON tl (body) USING EXTENDED(vsql_textsearch.bm25)
+  WITH (memtable_docs = 1);
+INSERT INTO tl VALUES (1, 'red fox'), (2, 'fox fox fox'), (3, 'fox in a box');
+
+--connect (con_mover, localhost, root,,)
+BEGIN;
+UPDATE tl SET body = 'blue whale' WHERE id = 1;
+UPDATE tl SET body = 'red fox' WHERE id = 1;
+UPDATE tl SET body = 'blue whale' WHERE id = 1;
+UPDATE tl SET body = 'red fox' WHERE id = 1;
+
+--connection default
+BEGIN;
+--send SELECT id FROM tl ORDER BY bm25_distance(body, 'fox') LIMIT 10 FOR SHARE
+
+--connection con_mover
+let $wait_condition =
+  SELECT COUNT(*) = 1 FROM information_schema.innodb_trx
+  WHERE trx_state = 'LOCK WAIT';
+--source include/wait_condition.inc
+COMMIT;
+
+--connection default
+--echo # Expected: 2, 3, 1, each once
+--reap
+COMMIT;
+--disconnect con_mover
+DROP TABLE tl;
+
+--echo #
+--echo # Many segments across a restart and a crash
+--echo #
+
+--disable_query_log
+let $i = 100;
+while ($i < 200) {
+  eval INSERT INTO docs VALUES ($i, 'filler number $i lorem ipsum');
+  inc $i;
+}
+--enable_query_log
+
+let $q1 = SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+let $q2 = SELECT COUNT(*) FROM (SELECT id FROM docs ORDER BY bm25_distance(body, 'ipsum') LIMIT 1000) AS t;
+let $q3 = SELECT id FROM docs ORDER BY bm25_distance(body, 'number 177') LIMIT 1;
+
+--echo # Expected: 10, 8; 100; 177
+eval $q1;
+eval $q2;
+eval $q3;
+
+--source include/restart_mysqld.inc
+--echo # The same after a restart
+eval $q1;
+eval $q2;
+eval $q3;
+
+--connect (con2, localhost, root,,)
+BEGIN;
+INSERT INTO docs VALUES (13, 'fox fox fox fox');
+INSERT INTO docs VALUES (14, 'more'), (15, 'rows'), (16, 'here');
+UPDATE docs SET body = 'nothing' WHERE id = 10;
+DELETE FROM docs WHERE id BETWEEN 100 AND 149;
+--connection default
+--source include/kill_and_restart_mysqld.inc
+--disconnect con2
+
+let $wait_condition = SELECT COUNT(*) = 0 FROM information_schema.innodb_trx;
+--source include/wait_condition.inc
+
+--echo # The open transaction is rolled back. Expected: 10, 8; 100; 177
+eval $q1;
+eval $q2;
+eval $q3;
+--echo # DML after recovery. Expected: 13, 10, 8
+INSERT INTO docs VALUES (13, 'fox fox fox fox');
+eval $q1;
+
+DROP TABLE docs;
+
+UNINSTALL EXTENSION vsql_textsearch;

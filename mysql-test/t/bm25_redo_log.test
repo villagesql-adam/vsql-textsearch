@@ -1,0 +1,67 @@
+# A bulk load into a bm25 index with MTR's default redo log
+# (innodb-redo-log-capacity=10M). Spills and merges write their segments in
+# the extension's own mini-transactions, many of them in one insert, so the
+# redo log fills and frees several times during the load. It passes with and
+# without the fix for villagesql-server#1685 (extension mini-transactions not
+# waiting for free redo space); it does not reproduce that issue.
+#
+# 8000 generated documents of 150 words (about 1 KB each), memtable_docs =
+# 500 and segments_per_level = 4: level-1 merges at 2000 documents and a
+# level-2 merge at 8000.
+
+INSTALL EXTENSION vsql_textsearch;
+
+SELECT @@innodb_redo_log_capacity AS redo_log_capacity;
+
+# The documents as text, so the expected matches can be counted with REGEXP.
+SET SESSION cte_max_recursion_depth = 10000;
+SET SESSION group_concat_max_len = 100000;
+CREATE TABLE seq (n INT PRIMARY KEY);
+INSERT INTO seq
+  WITH RECURSIVE s (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 8000)
+  SELECT n FROM s;
+CREATE TABLE src (id INT PRIMARY KEY, body VARCHAR(3000));
+INSERT INTO src
+  SELECT d.n, GROUP_CONCAT(CONCAT('w', (d.n * 31 + w.n * 17) % 20000)
+                           ORDER BY w.n SEPARATOR ' ')
+  FROM seq AS d JOIN seq AS w ON w.n <= 150
+  GROUP BY d.n;
+SELECT COUNT(*), MIN(LENGTH(body)), MAX(LENGTH(body)) FROM src;
+
+CREATE TABLE docs (id INT PRIMARY KEY, body DOC(3000));
+CREATE INDEX idx_body ON docs (body) USING EXTENDED(vsql_textsearch.bm25)
+  WITH (analyzer = 'simple', memtable_docs = 500, segments_per_level = 4);
+
+--echo # The bulk load, in INSERTs of 50 rows as the SQL check does
+--disable_query_log
+let $i = 0;
+while ($i < 160) {
+  eval INSERT INTO docs SELECT id, body FROM src
+       WHERE id > $i * 50 AND id <= ($i + 1) * 50;
+  inc $i;
+}
+--enable_query_log
+SELECT COUNT(*) FROM docs;
+
+# An index's id is "tablespace:root page"; the tablespace is the table's.
+SELECT j.id INTO @id
+FROM JSON_TABLE(bm25_indexes(), '$[*]'
+                COLUMNS (id VARCHAR(64) PATH '$.id',
+                         space BIGINT PATH '$.space')) AS j
+JOIN information_schema.INNODB_TABLES AS t ON t.SPACE = j.space
+WHERE t.NAME = 'test/docs';
+--echo # Expected: an empty memtable and one level-2 segment of 8000 documents
+SELECT JSON_EXTRACT(bm25_status(@id), '$.memtable', '$.segments') AS status;
+
+--echo # The index finds the documents holding a word, as REGEXP does
+SELECT COUNT(*) AS expected FROM src WHERE body REGEXP '(^| )w1234( |$)';
+SELECT COUNT(*) AS found FROM (
+  SELECT id FROM docs ORDER BY bm25_distance(body, 'w1234') LIMIT 10000) AS r;
+SELECT COUNT(*) AS expected FROM src WHERE body REGEXP '(^| )w17( |$)';
+SELECT COUNT(*) AS found FROM (
+  SELECT id FROM docs ORDER BY bm25_distance(body, 'w17') LIMIT 10000) AS r;
+
+DROP TABLE docs;
+DROP TABLE src;
+DROP TABLE seq;
+UNINSTALL EXTENSION vsql_textsearch;

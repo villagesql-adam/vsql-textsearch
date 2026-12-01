@@ -1,0 +1,285 @@
+INSTALL EXTENSION vsql_textsearch;
+#
+# The DOC type
+#
+CREATE TABLE d (id INT PRIMARY KEY, body DOC(20));
+SHOW CREATE TABLE d;
+Table	Create Table
+d	CREATE TABLE `d` (
+  `id` int NOT NULL,
+  `body` vsql_textsearch.DOC(20) DEFAULT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+INSERT INTO d VALUES (1, 'The Quick brown fox'), (2, ''), (3, NULL);
+SELECT id, body FROM d ORDER BY id;
+id	body
+1	The Quick brown fox
+2	
+3	NULL
+# Text longer than the column's length is rejected. Expected: 1, 2, 3
+INSERT INTO d VALUES (4, 'xxxxxxxxxxxxxxxxxxxxx');
+ERROR HY000: DOC: text longer than the column's length
+INSERT INTO d VALUES (4, 'xxxxxxxxxxxxxxxxxxxx');
+# Exactly 20 bytes is accepted. Expected: 4
+SELECT id FROM d WHERE id = 4;
+id
+4
+# Update and delete through the column store
+UPDATE d SET body = 'jumps' WHERE id = 1;
+DELETE FROM d WHERE id = 2;
+SELECT id, body FROM d ORDER BY id;
+id	body
+1	jumps
+3	NULL
+4	xxxxxxxxxxxxxxxxxxxx
+DROP TABLE d;
+# Lengths out of range
+CREATE TABLE d (id INT PRIMARY KEY, body DOC(0));
+ERROR 42000: Invalid length '0' for type 'vsql_textsearch.DOC' near 'DOC(0))' at line 1
+CREATE TABLE d (id INT PRIMARY KEY, body DOC(12001));
+ERROR 42000: DOC length must be in 1..12000, got 12001 near 'DOC(12001))' at line 1
+#
+# Ranked search
+#
+CREATE TABLE docs (id INT PRIMARY KEY, body DOC(3000));
+CREATE INDEX idx_body ON docs (body) USING EXTENDED(vsql_textsearch.bm25);
+SHOW CREATE TABLE docs;
+Table	Create Table
+docs	CREATE TABLE `docs` (
+  `id` int NOT NULL,
+  `body` vsql_textsearch.DOC(3000) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_body` (`body` `vsql_textsearch`.`bm25_ops`) USING EXTENDED(`vsql_textsearch`.`bm25`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+# Empty index
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 3;
+id
+INSERT INTO docs VALUES
+(1, 'The quick brown fox jumps over the lazy dog'),
+(2, 'A fox, a fox, and another fox'),
+(3, 'Lazy dogs sleep all day'),
+(4, 'Foxes are quick'),
+(5, 'Nothing to see here'),
+(6, NULL);
+# The KNN scan serves the query
+EXPLAIN FORMAT=TREE
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 3;
+EXPLAIN
+-> Limit: 3 row(s)  (cost=COST rows=ROWS)
+    -> Index KNN scan on docs using idx_body (body <-> 'fox'), limit 3  (cost=COST rows=ROWS)
+
+# Only documents with a query term; more occurrences rank higher, and
+# the english analyzer stems foxes to fox.
+# Expected: 2, then 4 (shorter) before 1
+SELECT id, ROUND(bm25_distance(body, 'fox'), 6) AS d
+FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+id	d
+2	-0.827297
+4	-0.658774
+1	-0.423497
+# Two terms. Expected: 1 first (has both), then 3, 2, 4
+SELECT id, ROUND(bm25_distance(body, 'lazy fox'), 6) AS d
+FROM docs ORDER BY bm25_distance(body, 'lazy fox') LIMIT 10;
+id	d
+1	-1.111366
+3	-0.837405
+2	-0.827297
+4	-0.658774
+# Stopwords and unknown words match nothing
+SELECT id FROM docs ORDER BY bm25_distance(body, 'the and') LIMIT 10;
+id
+SELECT id FROM docs ORDER BY bm25_distance(body, 'zebra') LIMIT 10;
+id
+# The limit cuts the ranking. Expected: 2
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 1;
+id
+2
+# Rows returned from the index carry the indexed text
+SELECT id, body FROM docs ORDER BY bm25_distance(body, 'dog') LIMIT 10;
+id	body
+3	Lazy dogs sleep all day
+1	The quick brown fox jumps over the lazy dog
+# The score needs the index scan's statistics: elsewhere it is an error
+SELECT bm25_distance(body, 'fox') FROM docs WHERE id = 1;
+ERROR HY000: VDF error in function 'bm25_distance': bm25_distance() needs the index statistics: use it in a query ordered by bm25_distance() on a bm25-indexed column, with the same query text
+#
+# DML
+#
+UPDATE docs SET body = 'no animals at all' WHERE id = 2;
+DELETE FROM docs WHERE id = 4;
+INSERT INTO docs VALUES (7, 'fox');
+# Expected: 7, 1
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+id
+7
+1
+UPDATE docs SET body = 'the fox returns' WHERE id = 6;
+UPDATE docs SET id = 8 WHERE id = 7;
+# Expected: 8, 6, 1
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+id
+8
+6
+1
+#
+# Rollback
+#
+BEGIN;
+INSERT INTO docs VALUES (9, 'fox fox fox');
+DELETE FROM docs WHERE id = 8;
+UPDATE docs SET body = 'gone' WHERE id = 1;
+# Own changes. Expected: 9, 6
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+id
+9
+6
+ROLLBACK;
+# Expected: 8, 6, 1
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+id
+8
+6
+1
+# A row changed several times in one transaction, including back to
+# its own text, then rolled back.
+BEGIN;
+UPDATE docs SET body = 'whale' WHERE id = 1;
+UPDATE docs SET body = 'The quick brown fox jumps over the lazy dog' WHERE id = 1;
+UPDATE docs SET body = 'frog' WHERE id = 1;
+ROLLBACK;
+# Expected: 3, 1 for lazy; nothing for whale and frog
+SELECT id FROM docs ORDER BY bm25_distance(body, 'lazy') LIMIT 10;
+id
+3
+1
+SELECT id FROM docs ORDER BY bm25_distance(body, 'whale frog') LIMIT 10;
+id
+#
+# MVCC: a snapshot keeps seeing the rows as they were
+#
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+UPDATE docs SET body = 'no fox here' WHERE id = 8;
+INSERT INTO docs VALUES (10, 'a fox, a fox');
+DELETE FROM docs WHERE id = 6;
+# Snapshot. Expected: 8, 6, 1
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+id
+8
+6
+1
+COMMIT;
+# After the snapshot. Expected: 10, 8, 1
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+id
+10
+8
+1
+#
+# Uncommitted inserts are not visible to others
+#
+BEGIN;
+INSERT INTO docs VALUES (11, 'fox');
+# Expected: 10, 8, 1
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+id
+10
+8
+1
+ROLLBACK;
+#
+# Locking read: a row changed to the same text several times by a
+# transaction the read waits for is returned once.
+#
+CREATE TABLE tl (id INT PRIMARY KEY, body DOC(3000));
+CREATE INDEX idx_tl ON tl (body) USING EXTENDED(vsql_textsearch.bm25);
+INSERT INTO tl VALUES (1, 'red fox'), (2, 'fox fox fox'), (3, 'fox in a box');
+BEGIN;
+UPDATE tl SET body = 'blue whale' WHERE id = 1;
+UPDATE tl SET body = 'red fox' WHERE id = 1;
+UPDATE tl SET body = 'blue whale' WHERE id = 1;
+UPDATE tl SET body = 'red fox' WHERE id = 1;
+BEGIN;
+SELECT id FROM tl ORDER BY bm25_distance(body, 'fox') LIMIT 10 FOR SHARE;
+COMMIT;
+# Expected: 2, 3, 1, each once (1 and 3 score the same; the row's
+# current version came last)
+id
+2
+3
+1
+COMMIT;
+DROP TABLE tl;
+#
+# Composite primary key
+#
+CREATE TABLE tc (a INT, b VARCHAR(10), body DOC(3000), PRIMARY KEY (a, b));
+CREATE INDEX idx_tc ON tc (body) USING EXTENDED(vsql_textsearch.bm25);
+INSERT INTO tc VALUES (1, 'x', 'fox'), (1, 'yy', 'red fox'), (2, '', 'dog');
+# Expected: (1,x), (1,yy)
+SELECT a, b FROM tc ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+a	b
+1	x
+1	yy
+DELETE FROM tc WHERE a = 1 AND b = 'x';
+# Expected: (1,yy)
+SELECT a, b FROM tc ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+a	b
+1	yy
+DROP TABLE tc;
+#
+# Index options
+#
+# Unquoted decimal values arrive as written (villagesql-server#1683).
+CREATE TABLE tt (id INT PRIMARY KEY, body DOC(3000));
+CREATE INDEX idx_tt ON tt (body) USING EXTENDED(vsql_textsearch.bm25)
+WITH (k1 = 1.5, b = 0.5);
+SHOW CREATE TABLE tt;
+Table	Create Table
+tt	CREATE TABLE `tt` (
+  `id` int NOT NULL,
+  `body` vsql_textsearch.DOC(3000) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_tt` (`body` `vsql_textsearch`.`bm25_ops`) USING EXTENDED(`vsql_textsearch`.`bm25`) WITH (`b` = '0.5', `k1` = '1.5')
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DROP TABLE tt;
+# Quoted values arrive as written
+CREATE TABLE ts (id INT PRIMARY KEY, body DOC(3000));
+CREATE INDEX idx_ts ON ts (body) USING EXTENDED(vsql_textsearch.bm25)
+WITH (analyzer = 'simple', k1 = '2.0', b = '0.5');
+SHOW CREATE TABLE ts;
+Table	Create Table
+ts	CREATE TABLE `ts` (
+  `id` int NOT NULL,
+  `body` vsql_textsearch.DOC(3000) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_ts` (`body` `vsql_textsearch`.`bm25_ops`) USING EXTENDED(`vsql_textsearch`.`bm25`) WITH (`analyzer` = 'simple', `b` = '0.5', `k1` = '2.0')
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+INSERT INTO ts VALUES (1, 'foxes'), (2, 'fox');
+# No stemming with the simple analyzer. Expected: 2
+SELECT id FROM ts ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+id
+2
+DROP TABLE ts;
+CREATE TABLE tb (id INT PRIMARY KEY, body DOC(3000));
+call mtr.add_suppression("Error parsing custom index options");
+CREATE INDEX i ON tb (body) USING EXTENDED(vsql_textsearch.bm25)
+WITH (analyzer = 'klingon');
+ERROR HY000: InnoDB: Custom type operation failed. See server error log for details.
+CREATE INDEX i ON tb (body) USING EXTENDED(vsql_textsearch.bm25)
+WITH (k1 = 'many');
+ERROR HY000: InnoDB: Custom type operation failed. See server error log for details.
+CREATE INDEX i ON tb (body) USING EXTENDED(vsql_textsearch.bm25)
+WITH (b = 2);
+ERROR HY000: InnoDB: Custom type operation failed. See server error log for details.
+CREATE INDEX i ON tb (body) USING EXTENDED(vsql_textsearch.bm25)
+WITH (colour = 'red');
+ERROR HY000: InnoDB: Custom type operation failed. See server error log for details.
+CREATE INDEX i ON tb (body) USING EXTENDED(vsql_textsearch.bm25)
+WITH (memtable_docs = 0);
+ERROR HY000: InnoDB: Custom type operation failed. See server error log for details.
+CREATE INDEX i ON tb (body) USING EXTENDED(vsql_textsearch.bm25)
+WITH (segments_per_level = 1);
+ERROR HY000: InnoDB: Custom type operation failed. See server error log for details.
+DROP TABLE tb;
+DROP TABLE docs;
+UNINSTALL EXTENSION vsql_textsearch;

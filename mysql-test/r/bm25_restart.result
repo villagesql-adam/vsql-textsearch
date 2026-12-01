@@ -1,0 +1,93 @@
+INSTALL EXTENSION vsql_textsearch;
+CREATE TABLE docs (id INT PRIMARY KEY, body DOC(3000));
+CREATE INDEX idx_body ON docs (body) USING EXTENDED(vsql_textsearch.bm25)
+WITH (analyzer = 'english', k1 = 1.5, memtable_docs = 50);
+INSERT INTO docs VALUES
+(1, 'The quick brown fox jumps over the lazy dog'),
+(2, 'A fox, a fox, and another fox'),
+(3, 'Lazy dogs sleep all day'),
+(4, 'Foxes are quick');
+DELETE FROM docs WHERE id = 4;
+UPDATE docs SET body = 'Lazy dogs sleep all day, every day' WHERE id = 3;
+SELECT j.id INTO @id
+FROM JSON_TABLE(bm25_indexes(), '$[*]'
+                COLUMNS (id VARCHAR(64) PATH '$.id',
+space BIGINT PATH '$.space')) AS j
+JOIN information_schema.INNODB_TABLES AS t ON t.SPACE = j.space
+WHERE t.NAME = 'test/docs';
+# Enough text to fill several pages of the record log
+# Before the restart
+SELECT id, ROUND(bm25_distance(body, 'lazy fox'), 6) AS d FROM docs ORDER BY bm25_distance(body, 'lazy fox') LIMIT 5;
+id	d
+1	-16.786308
+2	-10.553738
+3	-8.393154
+SELECT COUNT(*) FROM (SELECT id FROM docs ORDER BY bm25_distance(body, 'ipsum') LIMIT 1000) AS t;
+COUNT(*)
+300
+SELECT id FROM docs ORDER BY bm25_distance(body, 'number 377') LIMIT 1;
+id
+377
+# A table that is not opened between the restart and its DROP
+CREATE TABLE tu LIKE docs;
+INSERT INTO tu VALUES (1, 'fox');
+# restart
+DROP TABLE tu;
+# The same results after the restart
+SELECT id, ROUND(bm25_distance(body, 'lazy fox'), 6) AS d FROM docs ORDER BY bm25_distance(body, 'lazy fox') LIMIT 5;
+id	d
+1	-16.786308
+2	-10.553738
+3	-8.393154
+SELECT COUNT(*) FROM (SELECT id FROM docs ORDER BY bm25_distance(body, 'ipsum') LIMIT 1000) AS t;
+COUNT(*)
+300
+SELECT id FROM docs ORDER BY bm25_distance(body, 'number 377') LIMIT 1;
+id
+377
+# DML still reaches the index. Expected: 5 first
+INSERT INTO docs VALUES (5, 'lazy fox');
+SELECT id, ROUND(bm25_distance(body, 'lazy fox'), 6) AS d FROM docs ORDER BY bm25_distance(body, 'lazy fox') LIMIT 5;
+id	d
+5	-16.031357
+1	-15.61933
+2	-9.820929
+3	-7.809665
+#
+# Crash with a transaction open. Recovery rolls it back through the
+# index: the insert is removed and the delete and update are undone.
+#
+BEGIN;
+INSERT INTO docs VALUES (6, 'lazy lazy fox fox');
+UPDATE docs SET body = 'nothing' WHERE id = 1;
+DELETE FROM docs WHERE id = 5;
+# Kill and restart
+# Wait for the background rollback of the recovered transaction
+# As before the crash
+SELECT id, ROUND(bm25_distance(body, 'lazy fox'), 6) AS d FROM docs ORDER BY bm25_distance(body, 'lazy fox') LIMIT 5;
+id	d
+5	-16.031357
+1	-15.61933
+2	-9.820929
+3	-7.809665
+SELECT COUNT(*) FROM (SELECT id FROM docs ORDER BY bm25_distance(body, 'ipsum') LIMIT 1000) AS t;
+COUNT(*)
+300
+# No version is left behind for the rolled-back rows
+DELETE FROM docs WHERE id IN (1, 5);
+# Expected: 2, 3
+SELECT id FROM docs ORDER BY bm25_distance(body, 'lazy fox') LIMIT 5;
+id
+2
+3
+# And once more, after a clean restart
+# restart
+SELECT id FROM docs ORDER BY bm25_distance(body, 'lazy fox') LIMIT 5;
+id
+2
+3
+SELECT COUNT(*) FROM (SELECT id FROM docs ORDER BY bm25_distance(body, 'ipsum') LIMIT 1000) AS t;
+COUNT(*)
+300
+DROP TABLE docs;
+UNINSTALL EXTENSION vsql_textsearch;

@@ -1,0 +1,82 @@
+# The BM25 parameters k1 and b, set in WITH (...), are what the index scores
+# with: scores against the formula computed in SQL, rankings they change, and
+# the same scores after a restart (the parameters are read back from the
+# index's stored metadata).
+#
+#   score(d) = IDF * tf * (k1 + 1) / (tf + k1 * (1 - b + b * len / avg))
+#   IDF      = ln(1 + (N - df + 0.5) / (df + 0.5))
+#
+# The simple analyzer (no stemming, no stopwords) makes tf and len the word
+# counts, and lengths below 24 are stored exactly. The corpus, the same in
+# every table, is 4 documents of 11 words in all (avg 2.75); 'fox' is in 3:
+#
+#   1  fox                     tf 1, len 1
+#   2  fox fox fox dog         tf 3, len 4
+#   3  dog cat bird fish fox   tf 1, len 5
+#   4  cat                     tf 0, len 1
+
+INSTALL EXTENSION vsql_textsearch;
+
+CREATE TABLE expected (id INT PRIMARY KEY, tf INT, len INT);
+INSERT INTO expected VALUES (1, 1, 1), (2, 3, 4), (3, 1, 5);
+
+let $rows = (1, 'fox'), (2, 'fox fox fox dog'), (3, 'dog cat bird fish fox'),
+  (4, 'cat');
+
+CREATE TABLE t_default (id INT PRIMARY KEY, body DOC(100),
+  INDEX i (body) USING EXTENDED(vsql_textsearch.bm25)
+  WITH (analyzer = 'simple'));
+CREATE TABLE t_k0 (id INT PRIMARY KEY, body DOC(100),
+  INDEX i (body) USING EXTENDED(vsql_textsearch.bm25)
+  WITH (analyzer = 'simple', k1 = 0));
+CREATE TABLE t_b0 (id INT PRIMARY KEY, body DOC(100),
+  INDEX i (body) USING EXTENDED(vsql_textsearch.bm25)
+  WITH (analyzer = 'simple', b = 0));
+CREATE TABLE t_b1 (id INT PRIMARY KEY, body DOC(100),
+  INDEX i (body) USING EXTENDED(vsql_textsearch.bm25)
+  WITH (analyzer = 'simple', k1 = 1.2, b = 1));
+eval INSERT INTO t_default VALUES $rows;
+eval INSERT INTO t_k0 VALUES $rows;
+eval INSERT INTO t_b0 VALUES $rows;
+eval INSERT INTO t_b1 VALUES $rows;
+
+--echo # Scores against the formula. Expected: same = 1 on every row
+let $table = t_default;
+let $k1 = 1.2;
+let $b = 0.75;
+--source bm25_check_scores.inc
+--echo # k1 = 0: a term counts once, whatever tf. Expected: the three scores
+--echo # equal, and same = 1
+let $table = t_k0;
+let $k1 = 0;
+let $b = 0.75;
+--source bm25_check_scores.inc
+--echo # b = 0: length does not matter
+let $table = t_b0;
+let $k1 = 1.2;
+let $b = 0;
+--source bm25_check_scores.inc
+--echo # b = 1: tf is fully scaled by length
+let $table = t_b1;
+let $k1 = 1.2;
+let $b = 1;
+--source bm25_check_scores.inc
+
+--echo # The best match: the long document 2 (tf 3) with b = 0, the short
+--echo # document 1 (tf 1) with b = 1. Expected: 2, then 1
+SELECT id FROM t_b0 ORDER BY bm25_distance(body, 'fox') LIMIT 1;
+SELECT id FROM t_b1 ORDER BY bm25_distance(body, 'fox') LIMIT 1;
+
+--echo # After a restart the parameters are read back. Expected: same = 1
+--source include/restart_mysqld.inc
+let $table = t_default;
+let $k1 = 1.2;
+let $b = 0.75;
+--source bm25_check_scores.inc
+let $table = t_b1;
+let $k1 = 1.2;
+let $b = 1;
+--source bm25_check_scores.inc
+
+DROP TABLE t_default, t_k0, t_b0, t_b1, expected;
+UNINSTALL EXTENSION vsql_textsearch;

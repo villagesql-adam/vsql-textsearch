@@ -1,0 +1,254 @@
+# bm25 index on DOC(n) columns: ranked full-text search through the KNN
+# scan. DOC(n) values are kept in the extension's column store; the index
+# keys documents by column reference.
+
+INSTALL EXTENSION vsql_textsearch;
+
+--echo #
+--echo # The DOC type
+--echo #
+
+CREATE TABLE d (id INT PRIMARY KEY, body DOC(20));
+SHOW CREATE TABLE d;
+INSERT INTO d VALUES (1, 'The Quick brown fox'), (2, ''), (3, NULL);
+SELECT id, body FROM d ORDER BY id;
+--echo # Text longer than the column's length is rejected. Expected: 1, 2, 3
+# Literals, since only literals convert to DOC implicitly.
+--error 3219
+INSERT INTO d VALUES (4, 'xxxxxxxxxxxxxxxxxxxxx');
+INSERT INTO d VALUES (4, 'xxxxxxxxxxxxxxxxxxxx');
+--echo # Exactly 20 bytes is accepted. Expected: 4
+SELECT id FROM d WHERE id = 4;
+--echo # Update and delete through the column store
+UPDATE d SET body = 'jumps' WHERE id = 1;
+DELETE FROM d WHERE id = 2;
+SELECT id, body FROM d ORDER BY id;
+DROP TABLE d;
+
+--echo # Lengths out of range
+--error ER_PARSE_ERROR
+CREATE TABLE d (id INT PRIMARY KEY, body DOC(0));
+--error ER_PARSE_ERROR
+CREATE TABLE d (id INT PRIMARY KEY, body DOC(12001));
+
+--echo #
+--echo # Ranked search
+--echo #
+
+CREATE TABLE docs (id INT PRIMARY KEY, body DOC(3000));
+CREATE INDEX idx_body ON docs (body) USING EXTENDED(vsql_textsearch.bm25);
+SHOW CREATE TABLE docs;
+
+--echo # Empty index
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 3;
+
+INSERT INTO docs VALUES
+  (1, 'The quick brown fox jumps over the lazy dog'),
+  (2, 'A fox, a fox, and another fox'),
+  (3, 'Lazy dogs sleep all day'),
+  (4, 'Foxes are quick'),
+  (5, 'Nothing to see here'),
+  (6, NULL);
+
+--echo # The KNN scan serves the query
+--replace_regex /\(cost=[0-9.e+-]+ rows=[0-9.e+-]+\)/(cost=COST rows=ROWS)/
+EXPLAIN FORMAT=TREE
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 3;
+
+--echo # Only documents with a query term; more occurrences rank higher, and
+--echo # the english analyzer stems foxes to fox.
+--echo # Expected: 2, then 4 (shorter) before 1
+SELECT id, ROUND(bm25_distance(body, 'fox'), 6) AS d
+FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+
+--echo # Two terms. Expected: 1 first (has both), then 3, 2, 4
+SELECT id, ROUND(bm25_distance(body, 'lazy fox'), 6) AS d
+FROM docs ORDER BY bm25_distance(body, 'lazy fox') LIMIT 10;
+
+--echo # Stopwords and unknown words match nothing
+SELECT id FROM docs ORDER BY bm25_distance(body, 'the and') LIMIT 10;
+SELECT id FROM docs ORDER BY bm25_distance(body, 'zebra') LIMIT 10;
+
+--echo # The limit cuts the ranking. Expected: 2
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 1;
+
+--echo # Rows returned from the index carry the indexed text
+SELECT id, body FROM docs ORDER BY bm25_distance(body, 'dog') LIMIT 10;
+
+--echo # The score needs the index scan's statistics: elsewhere it is an error
+--error 3200
+SELECT bm25_distance(body, 'fox') FROM docs WHERE id = 1;
+
+--echo #
+--echo # DML
+--echo #
+
+UPDATE docs SET body = 'no animals at all' WHERE id = 2;
+DELETE FROM docs WHERE id = 4;
+INSERT INTO docs VALUES (7, 'fox');
+--echo # Expected: 7, 1
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+UPDATE docs SET body = 'the fox returns' WHERE id = 6;
+UPDATE docs SET id = 8 WHERE id = 7;
+--echo # Expected: 8, 6, 1
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+
+--echo #
+--echo # Rollback
+--echo #
+
+BEGIN;
+INSERT INTO docs VALUES (9, 'fox fox fox');
+DELETE FROM docs WHERE id = 8;
+UPDATE docs SET body = 'gone' WHERE id = 1;
+--echo # Own changes. Expected: 9, 6
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+ROLLBACK;
+--echo # Expected: 8, 6, 1
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+
+--echo # A row changed several times in one transaction, including back to
+--echo # its own text, then rolled back.
+BEGIN;
+UPDATE docs SET body = 'whale' WHERE id = 1;
+UPDATE docs SET body = 'The quick brown fox jumps over the lazy dog' WHERE id = 1;
+UPDATE docs SET body = 'frog' WHERE id = 1;
+ROLLBACK;
+--echo # Expected: 3, 1 for lazy; nothing for whale and frog
+SELECT id FROM docs ORDER BY bm25_distance(body, 'lazy') LIMIT 10;
+SELECT id FROM docs ORDER BY bm25_distance(body, 'whale frog') LIMIT 10;
+
+--echo #
+--echo # MVCC: a snapshot keeps seeing the rows as they were
+--echo #
+
+--connect (con1, localhost, root,,)
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+
+--connection default
+UPDATE docs SET body = 'no fox here' WHERE id = 8;
+INSERT INTO docs VALUES (10, 'a fox, a fox');
+DELETE FROM docs WHERE id = 6;
+
+--connection con1
+--echo # Snapshot. Expected: 8, 6, 1
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+COMMIT;
+--echo # After the snapshot. Expected: 10, 8, 1
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+
+--disconnect con1
+--source include/wait_until_disconnected.inc
+--connection default
+
+--echo #
+--echo # Uncommitted inserts are not visible to others
+--echo #
+
+--connect (con2, localhost, root,,)
+BEGIN;
+INSERT INTO docs VALUES (11, 'fox');
+--connection default
+--echo # Expected: 10, 8, 1
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+--connection con2
+ROLLBACK;
+--disconnect con2
+--source include/wait_until_disconnected.inc
+--connection default
+
+--echo #
+--echo # Locking read: a row changed to the same text several times by a
+--echo # transaction the read waits for is returned once.
+--echo #
+
+CREATE TABLE tl (id INT PRIMARY KEY, body DOC(3000));
+CREATE INDEX idx_tl ON tl (body) USING EXTENDED(vsql_textsearch.bm25);
+INSERT INTO tl VALUES (1, 'red fox'), (2, 'fox fox fox'), (3, 'fox in a box');
+
+--connect (con_mover, localhost, root,,)
+BEGIN;
+UPDATE tl SET body = 'blue whale' WHERE id = 1;
+UPDATE tl SET body = 'red fox' WHERE id = 1;
+UPDATE tl SET body = 'blue whale' WHERE id = 1;
+UPDATE tl SET body = 'red fox' WHERE id = 1;
+
+--connection default
+BEGIN;
+--send SELECT id FROM tl ORDER BY bm25_distance(body, 'fox') LIMIT 10 FOR SHARE
+
+--connection con_mover
+let $wait_condition =
+  SELECT COUNT(*) = 1 FROM information_schema.innodb_trx
+  WHERE trx_state = 'LOCK WAIT';
+--source include/wait_condition.inc
+COMMIT;
+
+--connection default
+--echo # Expected: 2, 3, 1, each once (1 and 3 score the same; the row's
+--echo # current version came last)
+--reap
+COMMIT;
+--disconnect con_mover
+DROP TABLE tl;
+
+--echo #
+--echo # Composite primary key
+--echo #
+
+CREATE TABLE tc (a INT, b VARCHAR(10), body DOC(3000), PRIMARY KEY (a, b));
+CREATE INDEX idx_tc ON tc (body) USING EXTENDED(vsql_textsearch.bm25);
+INSERT INTO tc VALUES (1, 'x', 'fox'), (1, 'yy', 'red fox'), (2, '', 'dog');
+--echo # Expected: (1,x), (1,yy)
+SELECT a, b FROM tc ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+DELETE FROM tc WHERE a = 1 AND b = 'x';
+--echo # Expected: (1,yy)
+SELECT a, b FROM tc ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+DROP TABLE tc;
+
+--echo #
+--echo # Index options
+--echo #
+
+--echo # Unquoted decimal values arrive as written (villagesql-server#1683).
+CREATE TABLE tt (id INT PRIMARY KEY, body DOC(3000));
+CREATE INDEX idx_tt ON tt (body) USING EXTENDED(vsql_textsearch.bm25)
+  WITH (k1 = 1.5, b = 0.5);
+SHOW CREATE TABLE tt;
+DROP TABLE tt;
+
+--echo # Quoted values arrive as written
+CREATE TABLE ts (id INT PRIMARY KEY, body DOC(3000));
+CREATE INDEX idx_ts ON ts (body) USING EXTENDED(vsql_textsearch.bm25)
+  WITH (analyzer = 'simple', k1 = '2.0', b = '0.5');
+SHOW CREATE TABLE ts;
+INSERT INTO ts VALUES (1, 'foxes'), (2, 'fox');
+--echo # No stemming with the simple analyzer. Expected: 2
+SELECT id FROM ts ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+DROP TABLE ts;
+
+CREATE TABLE tb (id INT PRIMARY KEY, body DOC(3000));
+call mtr.add_suppression("Error parsing custom index options");
+--error ER_VILLAGESQL_GENERIC_ERROR
+CREATE INDEX i ON tb (body) USING EXTENDED(vsql_textsearch.bm25)
+  WITH (analyzer = 'klingon');
+--error ER_VILLAGESQL_GENERIC_ERROR
+CREATE INDEX i ON tb (body) USING EXTENDED(vsql_textsearch.bm25)
+  WITH (k1 = 'many');
+--error ER_VILLAGESQL_GENERIC_ERROR
+CREATE INDEX i ON tb (body) USING EXTENDED(vsql_textsearch.bm25)
+  WITH (b = 2);
+--error ER_VILLAGESQL_GENERIC_ERROR
+CREATE INDEX i ON tb (body) USING EXTENDED(vsql_textsearch.bm25)
+  WITH (colour = 'red');
+--error ER_VILLAGESQL_GENERIC_ERROR
+CREATE INDEX i ON tb (body) USING EXTENDED(vsql_textsearch.bm25)
+  WITH (memtable_docs = 0);
+--error ER_VILLAGESQL_GENERIC_ERROR
+CREATE INDEX i ON tb (body) USING EXTENDED(vsql_textsearch.bm25)
+  WITH (segments_per_level = 1);
+DROP TABLE tb;
+
+DROP TABLE docs;
+
+UNINSTALL EXTENSION vsql_textsearch;

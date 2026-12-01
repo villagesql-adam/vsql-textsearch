@@ -1,0 +1,167 @@
+INSTALL EXTENSION vsql_textsearch;
+CREATE TABLE docs (id INT PRIMARY KEY, body DOC(3000));
+CREATE INDEX idx_body ON docs (body) USING EXTENDED(vsql_textsearch.bm25)
+WITH (memtable_docs = 2, segments_per_level = 2);
+SHOW CREATE TABLE docs;
+Table	Create Table
+docs	CREATE TABLE `docs` (
+  `id` int NOT NULL,
+  `body` vsql_textsearch.DOC(3000) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_body` (`body` `vsql_textsearch`.`bm25_ops`) USING EXTENDED(`vsql_textsearch`.`bm25`) WITH (`memtable_docs` = 2, `segments_per_level` = 2)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+INSERT INTO docs VALUES
+(1, 'The quick brown fox jumps over the lazy dog'),
+(2, 'A fox, a fox, and another fox'),
+(3, 'Lazy dogs sleep all day'),
+(4, 'Foxes are quick'),
+(5, 'Nothing to see here');
+# Expected: 2, 4, 1
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+id
+2
+4
+1
+# Expected: 1 first, then 3, 2, 4
+SELECT id FROM docs ORDER BY bm25_distance(body, 'lazy fox') LIMIT 10;
+id
+1
+3
+2
+4
+# Rows read from segments carry their text
+SELECT id, body FROM docs ORDER BY bm25_distance(body, 'dog') LIMIT 10;
+id	body
+3	Lazy dogs sleep all day
+1	The quick brown fox jumps over the lazy dog
+#
+# DML on segment documents
+#
+UPDATE docs SET body = 'no animals at all' WHERE id = 2;
+DELETE FROM docs WHERE id = 4;
+INSERT INTO docs VALUES (7, 'fox');
+# Expected: 7, 1
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+id
+7
+1
+UPDATE docs SET id = 8 WHERE id = 7;
+# Expected: 8, 1
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+id
+8
+1
+#
+# Rollback, including a row changed several times
+#
+BEGIN;
+INSERT INTO docs VALUES (9, 'fox fox fox');
+DELETE FROM docs WHERE id = 8;
+UPDATE docs SET body = 'whale' WHERE id = 1;
+UPDATE docs SET body = 'The quick brown fox jumps over the lazy dog' WHERE id = 1;
+UPDATE docs SET body = 'frog' WHERE id = 1;
+# Own changes. Expected: 9
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+id
+9
+ROLLBACK;
+# Expected: 8, 1
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+id
+8
+1
+# Expected: nothing
+SELECT id FROM docs ORDER BY bm25_distance(body, 'whale frog') LIMIT 10;
+id
+#
+# MVCC across spills
+#
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+UPDATE docs SET body = 'no fox here' WHERE id = 8;
+INSERT INTO docs VALUES (10, 'a fox, a fox'), (11, 'x'), (12, 'y');
+DELETE FROM docs WHERE id = 1;
+# Snapshot. Expected: 8, 1
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+id
+8
+1
+COMMIT;
+# After the snapshot. Expected: 10, 8
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+id
+10
+8
+#
+# Locking read while another transaction changes a segment row
+#
+CREATE TABLE tl (id INT PRIMARY KEY, body DOC(3000));
+CREATE INDEX idx_tl ON tl (body) USING EXTENDED(vsql_textsearch.bm25)
+WITH (memtable_docs = 1);
+INSERT INTO tl VALUES (1, 'red fox'), (2, 'fox fox fox'), (3, 'fox in a box');
+BEGIN;
+UPDATE tl SET body = 'blue whale' WHERE id = 1;
+UPDATE tl SET body = 'red fox' WHERE id = 1;
+UPDATE tl SET body = 'blue whale' WHERE id = 1;
+UPDATE tl SET body = 'red fox' WHERE id = 1;
+BEGIN;
+SELECT id FROM tl ORDER BY bm25_distance(body, 'fox') LIMIT 10 FOR SHARE;
+COMMIT;
+# Expected: 2, 3, 1, each once
+id
+2
+3
+1
+COMMIT;
+DROP TABLE tl;
+#
+# Many segments across a restart and a crash
+#
+# Expected: 10, 8; 100; 177
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+id
+10
+8
+SELECT COUNT(*) FROM (SELECT id FROM docs ORDER BY bm25_distance(body, 'ipsum') LIMIT 1000) AS t;
+COUNT(*)
+100
+SELECT id FROM docs ORDER BY bm25_distance(body, 'number 177') LIMIT 1;
+id
+177
+# restart
+# The same after a restart
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+id
+10
+8
+SELECT COUNT(*) FROM (SELECT id FROM docs ORDER BY bm25_distance(body, 'ipsum') LIMIT 1000) AS t;
+COUNT(*)
+100
+SELECT id FROM docs ORDER BY bm25_distance(body, 'number 177') LIMIT 1;
+id
+177
+BEGIN;
+INSERT INTO docs VALUES (13, 'fox fox fox fox');
+INSERT INTO docs VALUES (14, 'more'), (15, 'rows'), (16, 'here');
+UPDATE docs SET body = 'nothing' WHERE id = 10;
+DELETE FROM docs WHERE id BETWEEN 100 AND 149;
+# Kill and restart
+# The open transaction is rolled back. Expected: 10, 8; 100; 177
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+id
+10
+8
+SELECT COUNT(*) FROM (SELECT id FROM docs ORDER BY bm25_distance(body, 'ipsum') LIMIT 1000) AS t;
+COUNT(*)
+100
+SELECT id FROM docs ORDER BY bm25_distance(body, 'number 177') LIMIT 1;
+id
+177
+# DML after recovery. Expected: 13, 10, 8
+INSERT INTO docs VALUES (13, 'fox fox fox fox');
+SELECT id FROM docs ORDER BY bm25_distance(body, 'fox') LIMIT 10;
+id
+13
+10
+8
+DROP TABLE docs;
+UNINSTALL EXTENSION vsql_textsearch;

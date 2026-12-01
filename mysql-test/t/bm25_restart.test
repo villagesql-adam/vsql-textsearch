@@ -1,0 +1,101 @@
+# bm25 index across restarts: the postings are rebuilt from the stored
+# document records, and recovery rolls back an open transaction through the
+# index.
+
+INSTALL EXTENSION vsql_textsearch;
+
+CREATE TABLE docs (id INT PRIMARY KEY, body DOC(3000));
+CREATE INDEX idx_body ON docs (body) USING EXTENDED(vsql_textsearch.bm25)
+  WITH (analyzer = 'english', k1 = 1.5, memtable_docs = 50);
+INSERT INTO docs VALUES
+  (1, 'The quick brown fox jumps over the lazy dog'),
+  (2, 'A fox, a fox, and another fox'),
+  (3, 'Lazy dogs sleep all day'),
+  (4, 'Foxes are quick');
+DELETE FROM docs WHERE id = 4;
+UPDATE docs SET body = 'Lazy dogs sleep all day, every day' WHERE id = 3;
+# Purge first, so the first spill does not depend on how far purge got:
+# a segment keeps counting a document that dies after it is written. The
+# index's live count shows when purge has reached it: rows 1, 2 and 3.
+SELECT j.id INTO @id
+FROM JSON_TABLE(bm25_indexes(), '$[*]'
+                COLUMNS (id VARCHAR(64) PATH '$.id',
+                         space BIGINT PATH '$.space')) AS j
+JOIN information_schema.INNODB_TABLES AS t ON t.SPACE = j.space
+WHERE t.NAME = 'test/docs';
+let $wait_condition =
+  SELECT JSON_EXTRACT(bm25_status(@id), '$.live_versions') = 3;
+--source include/wait_condition.inc
+
+--echo # Enough text to fill several pages of the record log
+# Literals, since only literals convert to DOC implicitly.
+--let $filler = `SELECT REPEAT('lorem ipsum dolor ', 40)`
+--disable_query_log
+let $i = 100;
+while ($i < 400) {
+  eval INSERT INTO docs VALUES ($i, 'filler document number $i $filler');
+  inc $i;
+}
+--enable_query_log
+
+let $q1 = SELECT id, ROUND(bm25_distance(body, 'lazy fox'), 6) AS d FROM docs ORDER BY bm25_distance(body, 'lazy fox') LIMIT 5;
+let $q2 = SELECT COUNT(*) FROM (SELECT id FROM docs ORDER BY bm25_distance(body, 'ipsum') LIMIT 1000) AS t;
+let $q3 = SELECT id FROM docs ORDER BY bm25_distance(body, 'number 377') LIMIT 1;
+
+
+--echo # Before the restart
+eval $q1;
+eval $q2;
+eval $q3;
+
+--echo # A table that is not opened between the restart and its DROP
+CREATE TABLE tu LIKE docs;
+INSERT INTO tu VALUES (1, 'fox');
+
+--source include/restart_mysqld.inc
+
+DROP TABLE tu;
+
+--echo # The same results after the restart
+eval $q1;
+eval $q2;
+eval $q3;
+
+--echo # DML still reaches the index. Expected: 5 first
+INSERT INTO docs VALUES (5, 'lazy fox');
+eval $q1;
+
+--echo #
+--echo # Crash with a transaction open. Recovery rolls it back through the
+--echo # index: the insert is removed and the delete and update are undone.
+--echo #
+
+--connect (con1, localhost, root,,)
+BEGIN;
+INSERT INTO docs VALUES (6, 'lazy lazy fox fox');
+UPDATE docs SET body = 'nothing' WHERE id = 1;
+DELETE FROM docs WHERE id = 5;
+--connection default
+--source include/kill_and_restart_mysqld.inc
+--disconnect con1
+
+--echo # Wait for the background rollback of the recovered transaction
+let $wait_condition = SELECT COUNT(*) = 0 FROM information_schema.innodb_trx;
+--source include/wait_condition.inc
+
+--echo # As before the crash
+eval $q1;
+eval $q2;
+--echo # No version is left behind for the rolled-back rows
+DELETE FROM docs WHERE id IN (1, 5);
+--echo # Expected: 2, 3
+SELECT id FROM docs ORDER BY bm25_distance(body, 'lazy fox') LIMIT 5;
+
+--echo # And once more, after a clean restart
+--source include/restart_mysqld.inc
+SELECT id FROM docs ORDER BY bm25_distance(body, 'lazy fox') LIMIT 5;
+eval $q2;
+
+DROP TABLE docs;
+
+UNINSTALL EXTENSION vsql_textsearch;

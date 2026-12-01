@@ -1,0 +1,7 @@
+{
+  "name": "vsql_textsearch",
+  "version": "0.0.1",
+  "description": "BM25 full-text search index for VillageSQL",
+  "author": "VillageSQL Contributors",
+  "license": "GPL-2.0"
+}
