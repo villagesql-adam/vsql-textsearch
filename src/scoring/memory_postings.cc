@@ -62,6 +62,13 @@ class MemoryPostingCursor final : public PostingCursor {
   uint32_t max_tf() const override { return list_.max_tf_; }
   uint8_t min_norm() const override { return list_.min_norm_; }
 
+  bool positions(std::vector<uint32_t> *out) override {
+    if (list_.positions_.empty()) return false;
+    const std::vector<uint32_t> &p = list_.positions_[pos_];
+    out->insert(out->end(), p.begin(), p.end());
+    return true;
+  }
+
  private:
   const MemoryPostings &list_;
   size_t pos_ = 0;
@@ -90,6 +97,22 @@ MemoryPostings::MemoryPostings(std::vector<Posting> postings,
     }
     blocks_.push_back(block);
   }
+}
+
+MemoryPostings::MemoryPostings(std::vector<Posting> postings,
+                               std::vector<std::vector<uint32_t>> positions,
+                               size_t block_size)
+    : MemoryPostings(std::move(postings), block_size) {
+  if (positions.size() != postings_.size()) {
+    throw std::invalid_argument("positions differ from the postings");
+  }
+  for (size_t i = 0; i < positions.size(); i++) {
+    const std::vector<uint32_t> &p = positions[i];
+    if (p.size() != postings_[i].tf || !std::is_sorted(p.begin(), p.end())) {
+      throw std::invalid_argument("positions do not match the tf");
+    }
+  }
+  positions_ = std::move(positions);
 }
 
 std::unique_ptr<PostingCursor> MemoryPostings::cursor() const {

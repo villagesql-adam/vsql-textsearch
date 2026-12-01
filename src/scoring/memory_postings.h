@@ -42,6 +42,11 @@ class MemoryPostings {
   // doc may be kNoMoreDocs; throws std::invalid_argument otherwise.
   explicit MemoryPostings(std::vector<Posting> postings,
                           size_t block_size = kDefaultBlockSize);
+  // With each posting's positions: positions[i] holds postings[i].tf
+  // ascending positions. Throws std::invalid_argument if they do not.
+  MemoryPostings(std::vector<Posting> postings,
+                 std::vector<std::vector<uint32_t>> positions,
+                 size_t block_size = kDefaultBlockSize);
 
   // A cursor positioned on the first posting. The cursor must not outlive
   // this object.
@@ -53,6 +58,7 @@ class MemoryPostings {
   friend class MemoryPostingCursor;
 
   std::vector<Posting> postings_;
+  std::vector<std::vector<uint32_t>> positions_;  // empty: none
   std::vector<PostingCursor::BlockInfo> blocks_;
   uint32_t max_tf_ = 0;
   uint8_t min_norm_ = 255;

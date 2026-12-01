@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <vector>
 
 namespace vts::scoring {
 
@@ -61,6 +62,10 @@ class PostingCursor {
   // Highest term frequency and smallest norm over the whole list.
   virtual uint32_t max_tf() const = 0;
   virtual uint8_t min_norm() const = 0;
+
+  // Appends the term's positions in the current document, ascending, to
+  // out. Returns false if this list carries no positions.
+  virtual bool positions(std::vector<uint32_t> * /*out*/) { return false; }
 };
 
 }  // namespace vts::scoring

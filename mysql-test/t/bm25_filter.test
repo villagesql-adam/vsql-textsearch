@@ -2,9 +2,8 @@
 # returns only the rows whose text matches the filter, in score order, with
 # the same scores as without a filter. The filter syntax is query.h's (AND,
 # OR, NOT, grouping, phrases, word distances, prefixes), analyzed with the
-# index's analyzer. Postings decide terms, prefixes and the operators; only
-# a phrase's candidates are read and checked against their text, which
-# bm25_status() counts as filter.verified.
+# index's analyzer. Postings decide the filter without reading any document:
+# phrases and word distances from the positions of their words.
 #
 # The server converts the query argument to the column's type (DOC) only
 # from a literal, a parameter or a user variable, not from a function call,
@@ -68,29 +67,35 @@ SET @q = bm25_query('fox', '!dog');
 EXECUTE s USING @q;
 DEALLOCATE PREPARE s;
 
---echo # Filters without a phrase read no documents
-SELECT j.id INTO @id
-FROM JSON_TABLE(bm25_indexes(), '$[*]'
-                COLUMNS (id VARCHAR(64) PATH '$.id',
-                         space BIGINT PATH '$.space')) AS j
-JOIN information_schema.INNODB_TABLES AS t ON t.SPACE = j.space
-WHERE t.NAME = 'test/docs';
-SELECT JSON_EXTRACT(bm25_status(@id), '$.filter.verified') INTO @verified;
-SET @q = bm25_query('fox', '(dog | lazy) & !cat');
---echo # Expected: 3, 2, 1
-SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
-SET @q = bm25_query('foxes', 'foxg* | !dog');
---echo # Expected: 6
-SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
---echo # Expected: 0
-SELECT JSON_EXTRACT(bm25_status(@id), '$.filter.verified') - @verified
-  AS documents_read;
---echo # A phrase reads its candidates: those with every word of it.
---echo # Expected: 1, and one read
-SET @q = bm25_query('fox', '"lazy dog"');
-SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
-SELECT JSON_EXTRACT(bm25_status(@id), '$.filter.verified') - @verified
-  AS documents_read;
+--echo # Phrases and word distances, from the positions in the memtable
+--echo # and then in a segment. Expected each time: 1; 1; nothing; 3, 2, 1
+let $phrases = 2;
+while ($phrases) {
+  SET @q = bm25_query('fox', '"lazy dog"');
+  SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+  SET @q = bm25_query('fox', 'brown <-> fox');
+  SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+  --echo # All the words, but not next to each other
+  SET @q = bm25_query('fox', '"dog lazy"');
+  SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+  SET @q = bm25_query('fox', 'dog | fox <-> slee*');
+  SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+  if ($phrases == 2) {
+    SELECT j.id INTO @id
+    FROM JSON_TABLE(bm25_indexes(), '$[*]'
+                    COLUMNS (id VARCHAR(64) PATH '$.id',
+                             space BIGINT PATH '$.space')) AS j
+    JOIN information_schema.INNODB_TABLES AS t ON t.SPACE = j.space
+    WHERE t.NAME = 'test/docs';
+    --disable_result_log
+    SELECT bm25_spill(@id);
+    --enable_result_log
+    --echo # Spilled to a segment
+    SELECT JSON_LENGTH(bm25_status(@id), '$.segments') AS segments,
+           JSON_EXTRACT(bm25_status(@id), '$.memtable') AS memtable;
+  }
+  dec $phrases;
+}
 
 --echo # A NULL filter is no filter. Expected: 4, 3, 2, 1
 SET @q = bm25_query('fox', NULL);

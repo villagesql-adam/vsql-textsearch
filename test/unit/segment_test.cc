@@ -73,13 +73,21 @@ Fixture random_fixture(std::mt19937 &rng, size_t n_docs, size_t n_terms,
     uint32_t length = 0;
     for (size_t t : chosen) {
       const uint32_t tf = rng() % 10 == 0 ? 1 + rng() % 50 : 1 + rng() % 3;
-      d.terms.emplace_back(f.vocabulary[t], tf);
+      // Ascending, with large gaps now and then.
+      std::vector<uint32_t> positions;
+      uint32_t at = rng() % 4;
+      for (uint32_t j = 0; j < tf; j++) {
+        positions.push_back(at);
+        at += rng() % 20 == 0 ? 1 + rng() % 100000 : 1 + rng() % 4;
+      }
+      d.terms.emplace_back(f.vocabulary[t], std::move(positions));
       length += tf;
     }
     d.meta.length = length + rng() % 5;  // stopwords and the like
     if (!d.meta.dead) {
-      for (const auto &[term, tf] : d.terms) {
-        f.postings[term].emplace_back(d.id, tf);
+      for (const auto &[term, positions] : d.terms) {
+        f.postings[term].emplace_back(d.id,
+                                      static_cast<uint32_t>(positions.size()));
       }
     }
     f.docs.push_back(std::move(d));
@@ -362,6 +370,36 @@ TEST(SegmentTest, ExportLiveRebuildsTheDocuments) {
   }
 }
 
+// A cursor gives each document's positions as written, read in order or
+// after a jump, and across blocks.
+TEST(SegmentTest, PositionsMatchTheDocuments) {
+  std::mt19937 rng(21);
+  const Fixture f = random_fixture(rng, 2000, 60, 5);
+  MemoryStorage storage;
+  const auto segment = store(&storage, f);
+  for (const auto &[term, expected] : f.postings) {
+    std::string error;
+    auto c = cursor_for(*segment, term, &error);
+    for (const auto &[doc, tf] : expected) {
+      // Skip some documents, so a jump lands in a block whose positions are
+      // not read yet.
+      if (rng() % 3 == 0) continue;
+      c->advance(doc);
+      ASSERT_EQ(c->doc(), doc);
+      std::vector<uint32_t> positions;
+      ASSERT_TRUE(c->positions(&positions));
+      const auto &terms = doc_of(f, doc).terms;
+      const auto it =
+          std::find_if(terms.begin(), terms.end(),
+                       [&](const auto &t) { return t.first == term; });
+      ASSERT_NE(it, terms.end());
+      EXPECT_EQ(positions, it->second) << term << " in " << doc;
+      EXPECT_EQ(positions.size(), tf);
+    }
+    EXPECT_EQ(error, "");
+  }
+}
+
 TEST(SegmentTest, OpenRejectsCorruptSegments) {
   std::mt19937 rng(13);
   const Fixture f = random_fixture(rng, 100, 10, 0, /*gaps=*/false);
@@ -385,6 +423,12 @@ TEST(SegmentTest, OpenRejectsCorruptSegments) {
   std::string bad_magic = good;
   bad_magic[0] ^= 1;
   EXPECT_FALSE(try_open(bad_magic, 0, 99, 100).is_ok());
+  std::string old_version = good;
+  old_version[4] = 3;
+  const Status version = try_open(old_version, 0, 99, 100);
+  EXPECT_EQ(version.message(),
+            "text index segment has format version 3, this build reads 4: "
+            "drop the index and create it again");
   std::string bad_flags = good;
   bad_flags[88] = 0x40; // first document's flags
   EXPECT_FALSE(try_open(bad_flags, 0, 99, 100).is_ok());
@@ -400,7 +444,7 @@ TEST(SegmentTest, SingleDocumentAndAllDead) {
   one[0].id = 0;
   one[0].meta = DocMeta{5, 0, 2, false};
   one[0].pk = "k";
-  one[0].terms = {{"a", 1}, {"b", 1}};
+  one[0].terms = {{"a", {0}}, {"b", {1}}};
   Fixture f;
   f.docs = one;
   const auto segment = store(&storage, f);

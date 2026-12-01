@@ -33,17 +33,18 @@ namespace {
 //   [56] dictionary  [64] sparse index  [72] sparse entries u64
 //   [80] end of the segment u64  [88] ids
 constexpr uint32_t kMagic = 0x47535456;  // "VTSG"
-constexpr uint8_t kVersion = 3;
+constexpr uint8_t kVersion = 4;
 constexpr size_t kHeaderSize = 88;
 constexpr size_t kMetaSize = 17;  // flags, inserting trx, deleting trx
-constexpr size_t kSkipSize = 22;  // see Skip
+constexpr size_t kSkipSize = 26;  // see Skip
 
 static_assert(kRecordFlagsOffset == 0 && kRecordDelTrxOffset == 9,
               "doc state uses the document record header layout");
 
 struct Skip {
-  uint64_t data;     // offset of the block's bytes
-  uint32_t length;   // their size
+  uint64_t data;        // offset of the block's bytes
+  uint32_t length;      // their size
+  uint32_t pos_length;  // size of the positions that follow them
   uint32_t last;     // last local id in the block
   uint32_t max_tf;
   uint8_t min_norm;
@@ -53,6 +54,7 @@ struct Skip {
 void put_skip(std::string *out, const Skip &s) {
   bytes::put_u64(out, s.data);
   bytes::put_u32(out, s.length);
+  bytes::put_u32(out, s.pos_length);
   bytes::put_u32(out, s.last);
   bytes::put_u32(out, s.max_tf);
   bytes::put_u8(out, s.min_norm);
@@ -63,10 +65,11 @@ Skip get_skip(const char *p) {
   Skip s;
   s.data = bytes::get_u64(p);
   s.length = bytes::get_u32(p + 8);
-  s.last = bytes::get_u32(p + 12);
-  s.max_tf = bytes::get_u32(p + 16);
-  s.min_norm = static_cast<uint8_t>(p[20]);
-  s.count = static_cast<uint8_t>(p[21]);
+  s.pos_length = bytes::get_u32(p + 12);
+  s.last = bytes::get_u32(p + 16);
+  s.max_tf = bytes::get_u32(p + 20);
+  s.min_norm = static_cast<uint8_t>(p[24]);
+  s.count = static_cast<uint8_t>(p[25]);
   return s;
 }
 
@@ -110,12 +113,13 @@ std::string build_segment(const std::vector<SegmentDoc> &docs) {
   put_strings(&out, pks);
 
   // Invert the live documents.
-  std::map<std::string_view, std::vector<std::pair<uint32_t, uint32_t>>>
+  std::map<std::string_view,
+           std::vector<std::pair<uint32_t, const std::vector<uint32_t> *>>>
       inverted;
   for (uint64_t i = 0; i < n; i++) {
     if (docs[i].meta.dead) continue;
-    for (const auto &[term, tf] : docs[i].terms) {
-      inverted[term].emplace_back(static_cast<uint32_t>(i), tf);
+    for (const auto &[term, positions] : docs[i].terms) {
+      inverted[term].emplace_back(static_cast<uint32_t>(i), &positions);
     }
   }
 
@@ -136,16 +140,25 @@ std::string build_segment(const std::vector<SegmentDoc> &docs) {
       Skip s{};
       s.data = data.size();  // relative for now
       s.min_norm = 255;
+      std::string positions;
       for (size_t j = start; j < end; j++) {
-        const auto [local, tf] = postings[j];
+        const auto [local, pos] = postings[j];
+        const auto tf = static_cast<uint32_t>(pos->size());
         bytes::put_varint(&data, local - prev);
         bytes::put_varint(&data, tf);
         prev = local;
         s.max_tf = std::max(s.max_tf, tf);
         s.min_norm = std::min(
             s.min_norm, scoring::encode_length(docs[local].meta.length));
+        uint32_t last_position = 0;
+        for (const uint32_t p : *pos) {
+          bytes::put_varint(&positions, p - last_position);
+          last_position = p;
+        }
       }
       s.length = static_cast<uint32_t>(data.size() - s.data);
+      s.pos_length = static_cast<uint32_t>(positions.size());
+      data.append(positions);
       s.last = prev;
       s.count = static_cast<uint8_t>(end - start);
       skips.push_back(s);
@@ -213,7 +226,12 @@ Status Segment::open(Storage *storage, BlobId blob, DocId first, DocId last,
   if (!s.is_ok()) return s;
   const char *h = header.data();
   if (bytes::get_u32(h) != kMagic) return corrupt("bad magic");
-  if (static_cast<uint8_t>(h[4]) != kVersion) return corrupt("bad version");
+  if (const uint8_t version = static_cast<uint8_t>(h[4]); version != kVersion) {
+    return Status::error("text index segment has format version " +
+                         std::to_string(version) + ", this build reads " +
+                         std::to_string(kVersion) +
+                         ": drop the index and create it again");
+  }
   const DocId first_id = bytes::get_u64(h + 8);
   const uint64_t n = bytes::get_u64(h + 16);
   seg->meta_offset_ = bytes::get_u64(h + 32);
@@ -363,7 +381,8 @@ Status Segment::export_live(const std::vector<DocMeta> &metas,
   // Rebuild each document's terms from the postings, in dictionary order,
   // so each list comes out sorted.
   const size_t n = ids_.size();
-  std::vector<std::vector<std::pair<std::string, uint32_t>>> terms(n);
+  std::vector<std::vector<std::pair<std::string, std::vector<uint32_t>>>> terms(
+      n);
   std::string dict;
   Status s = storage_->read(blob_, dict_offset_, sparse_offset_ - dict_offset_,
                             &dict);
@@ -380,7 +399,10 @@ Status Segment::export_live(const std::vector<DocMeta> &metas,
     }
     auto c = cursor(info, &error);
     for (; c->doc() != scoring::kNoMoreDocs; c->next()) {
-      terms[local(c->doc())].emplace_back(std::string(term), c->tf());
+      std::vector<uint32_t> positions;
+      if (!c->positions(&positions)) break;  // error set
+      terms[local(c->doc())].emplace_back(std::string(term),
+                                          std::move(positions));
     }
     if (!error.empty()) return Status::error(error);
   }
@@ -537,7 +559,53 @@ class SegmentCursor final : public scoring::PostingCursor {
   uint32_t max_tf() const override { return max_tf_; }
   uint8_t min_norm() const override { return min_norm_; }
 
+  bool positions(std::vector<uint32_t> *out) override {
+    if (exhausted_) return false;
+    if (positions_block_ != block_ && !load_positions()) return false;
+    out->insert(out->end(),
+                positions_.begin() + static_cast<std::ptrdiff_t>(starts_[pos_]),
+                positions_.begin() +
+                    static_cast<std::ptrdiff_t>(starts_[pos_] + tfs_[pos_]));
+    return true;
+  }
+
  private:
+  // Reads and decodes the current block's positions, which only phrases
+  // need, so scoring never reads them.
+  bool load_positions() {
+    const Skip &skip = skips_[block_];
+    std::string data;
+    Status s = segment_->storage_->read(
+        segment_->blob_, skip.data + skip.length, skip.pos_length, &data);
+    if (!s.is_ok()) {
+      fail(s.message());
+      return false;
+    }
+    bytes::Reader r(data);
+    positions_.clear();
+    starts_.clear();
+    for (const uint32_t tf : tfs_) {
+      starts_.push_back(positions_.size());
+      uint64_t position = 0;
+      for (uint32_t i = 0; i < tf; i++) {
+        uint64_t delta;
+        if (!r.varint(&delta) ||
+            delta > std::numeric_limits<uint32_t>::max() - position) {
+          fail("text index segment is corrupt: bad positions");
+          return false;
+        }
+        position += delta;
+        positions_.push_back(static_cast<uint32_t>(position));
+      }
+    }
+    if (!r.empty()) {
+      fail("text index segment is corrupt: positions do not match the block");
+      return false;
+    }
+    positions_block_ = block_;
+    return true;
+  }
+
   // The first block at or after from whose last local id is >= local.
   size_t first_block_from(size_t from, uint64_t local) const {
     auto it = std::lower_bound(
@@ -603,6 +671,11 @@ class SegmentCursor final : public scoring::PostingCursor {
   std::vector<uint32_t> tfs_;
   size_t pos_ = 0;
   bool exhausted_ = false;
+  // The positions of block positions_block_, and where each document's
+  // start.
+  size_t positions_block_ = std::numeric_limits<size_t>::max();
+  std::vector<uint32_t> positions_;
+  std::vector<size_t> starts_;
 };
 
 std::unique_ptr<scoring::PostingCursor> Segment::cursor(
