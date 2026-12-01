@@ -21,6 +21,11 @@ The column type and the SQL surface are work in progress:
   only in a query the index serves.
 - Creating an index on a table that already has rows is not tested yet;
   every test creates it on an empty table.
+- The maintenance functions (`bm25_indexes`, `bm25_status`, `bm25_spill`,
+  `bm25_merge`) are a temporary interface for testing and inspection. They
+  name an index by an internal id (`tablespace:root page`) and check no
+  privileges. They will be replaced once the server can resolve an index by
+  name.
 
 All of this may change without notice, including the stored format.
 
@@ -50,7 +55,11 @@ The bm25 index keys its documents by those column references (the server
 maps a reference to its row) and keeps no copy of the text. The column
 store is the one vsql-vector uses for SVECTOR.
 
-## Maintenance
+## Maintenance (temporary interface)
+
+Spills and merges happen on their own, as `memtable_docs` and
+`segments_per_level` say. These functions are for testing and inspection;
+see the status above.
 
 ```sql
 SELECT bm25_indexes();          -- status of every loaded bm25 index (JSON)
