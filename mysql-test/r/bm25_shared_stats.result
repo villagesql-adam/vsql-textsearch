@@ -1,0 +1,83 @@
+INSTALL EXTENSION vsql_textsearch;
+CREATE TABLE a (id INT PRIMARY KEY, body DOC(200),
+INDEX idx (body) USING EXTENDED(vsql_textsearch.bm25)
+WITH (analyzer = 'simple'));
+CREATE TABLE b (id INT PRIMARY KEY, body DOC(200),
+INDEX idx (body) USING EXTENDED(vsql_textsearch.bm25)
+WITH (analyzer = 'simple'));
+INSERT INTO a VALUES
+(1, 'fox'), (2, 'fox dog'), (3, 'fox fox cat'), (4, 'dog'),
+(5, 'cat'), (6, 'bird'), (7, 'cow'), (8, 'pig');
+INSERT INTO b VALUES
+(11, 'fox'), (12, 'fox'), (13, 'fox'), (14, 'fox');
+# The scores of a alone
+SELECT id, ROUND(bm25_distance(body, 'fox'), 6) AS d
+FROM a ORDER BY bm25_distance(body, 'fox') LIMIT 3;
+id	d
+1	-1.063068
+3	-0.974668
+2	-0.796375
+# With an uncorrelated subquery scanning b first. Expected: the same d
+EXPLAIN FORMAT=TREE
+SELECT id, (SELECT b.id FROM b ORDER BY bm25_distance(b.body, 'fox') LIMIT 1)
+AS nb, ROUND(bm25_distance(a.body, 'fox'), 6) AS d
+FROM a ORDER BY bm25_distance(a.body, 'fox') LIMIT 3;
+EXPLAIN
+-> Limit: 3 row(s)  (cost=COST rows=ROWS)
+    -> Index KNN scan on a using idx (body <-> 'fox'), limit 3  (cost=COST rows=ROWS)
+-> Select #2 (subquery in projection; run only once)
+    -> Limit: 1 row(s)  (cost=COST rows=ROWS)
+        -> Index KNN scan on b using idx (body <-> 'fox'), limit 1  (cost=COST rows=ROWS)
+
+SELECT id, (SELECT b.id FROM b ORDER BY bm25_distance(b.body, 'fox') LIMIT 1)
+AS nb, ROUND(bm25_distance(a.body, 'fox'), 6) AS d
+FROM a ORDER BY bm25_distance(a.body, 'fox') LIMIT 3;
+id	nb	d
+1	11	-1.063068
+3	11	-0.974668
+2	11	-0.796375
+# With a correlated subquery. Expected: the same d
+SELECT id, (SELECT b.id FROM b WHERE b.id <> a.id
+ORDER BY bm25_distance(b.body, 'fox') LIMIT 1) AS nb,
+ROUND(bm25_distance(a.body, 'fox'), 6) AS d
+FROM a ORDER BY bm25_distance(a.body, 'fox') LIMIT 3;
+id	nb	d
+1	11	-1.063068
+3	11	-0.974668
+2	11	-0.796375
+# The subquery after the score: rows after the first. Expected: the same d
+SELECT id, ROUND(bm25_distance(a.body, 'fox'), 6) AS d,
+(SELECT b.id FROM b WHERE b.id <> a.id
+ORDER BY bm25_distance(b.body, 'fox') LIMIT 1) AS nb
+FROM a ORDER BY bm25_distance(a.body, 'fox') LIMIT 3;
+id	d	nb
+1	-1.063068	11
+3	-0.974668	11
+2	-0.796375	11
+# The subquery's scan reaches EOF (LIMIT above its matches): its
+# statistics are gone before the outer score. Expected: the same d
+SELECT id, (SELECT COUNT(*) FROM (SELECT b.id FROM b
+ORDER BY bm25_distance(b.body, 'fox') LIMIT 10) AS x) AS nb,
+ROUND(bm25_distance(a.body, 'fox'), 6) AS d
+FROM a ORDER BY bm25_distance(a.body, 'fox') LIMIT 3;
+id	nb	d
+1	4	-1.063068
+3	4	-0.974668
+2	4	-0.796375
+# The outer row scored inside the subquery, while the subquery's scan
+# is open: an error
+SELECT id, (SELECT ROUND(bm25_distance(a.body, 'fox'), 6) FROM b
+ORDER BY bm25_distance(b.body, 'fox') LIMIT 1) AS d
+FROM a ORDER BY bm25_distance(a.body, 'fox') LIMIT 3;
+ERROR HY000: VDF error in function 'bm25_distance': bm25_distance() cannot tell which index's statistics to use: scans of two bm25 indexes with the same query text are open
+# Two scans of the same index have the same statistics. Expected:
+# 1, 3, 2 with the d of a alone
+SELECT id, (SELECT ROUND(bm25_distance(a.body, 'fox'), 6) FROM a AS a2
+ORDER BY bm25_distance(a2.body, 'fox') LIMIT 1) AS d
+FROM a ORDER BY bm25_distance(a.body, 'fox') LIMIT 3;
+id	d
+1	-1.063068
+3	-0.974668
+2	-0.796375
+DROP TABLE a, b;
+UNINSTALL EXTENSION vsql_textsearch;

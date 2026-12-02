@@ -183,6 +183,7 @@ bool check_index(const Index &index, char *err, uint32_t err_len) {
 // What standalone_score() needs from an open scan.
 struct ScoringEntry {
   uint64_t id;
+  const Bm25Index *index;
   std::string query;
   std::shared_ptr<const analysis::Analyzer> analyzer;
   scoring::Bm25Params params;
@@ -462,6 +463,7 @@ bool begin(StorageCtx *ctx, const Index &index, MtrCtx::Ref /*mctx*/,
 
   ScoringEntry entry;
   entry.id = tl_next_scoring_id++;
+  entry.index = bi;
   entry.query = c->query;
   entry.analyzer = bi->analyzer;
   entry.params = bi->text->options().bm25;
@@ -562,6 +564,16 @@ bool standalone_score(std::string_view doc, std::string_view query,
         "ordered by bm25_distance() on a bm25-indexed column, with the same "
         "query text";
     return false;
+  }
+  // The scans of two indexes with this query text have different
+  // statistics, and the document does not say which index it is from.
+  for (const ScoringEntry &e : tl_scoring) {
+    if (e.query == query && e.index != entry->index) {
+      *error =
+          "bm25_distance() cannot tell which index's statistics to use: "
+          "scans of two bm25 indexes with the same query text are open";
+      return false;
+    }
   }
 
   std::map<std::string, uint32_t, std::less<>> tf;

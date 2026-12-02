@@ -50,9 +50,10 @@ many segments of one size merge into the next size.
 `bm25_distance` is the negated BM25 score, so the best match comes first in
 ascending order. It is computed with the statistics of an index scan of the
 same query, so it only works in a query that the index serves; elsewhere it
-fails with an error. One case is not caught: two scans with the same query
-text in one statement (two bm25 indexes in a join or subquery) share
-statistics, so a score in the select list may come from the other index.
+fails with an error. It also fails where scans of two bm25 indexes with
+the same query text are open, as for a row of one index scored inside a
+subquery ordered on the other: the score cannot tell which index's
+statistics to use.
 
 `DOC(n)` is text of up to `n` bytes of UTF-8, `n` from 1 to 12000. The
 extension keeps DOC values in its own column store, in fixed-size records
