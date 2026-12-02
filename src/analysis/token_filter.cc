@@ -16,6 +16,8 @@
 
 #include "analysis/token_filter.h"
 
+#include <algorithm>
+
 #include "vts_porter.h"
 
 #include "analysis/unicode.h"

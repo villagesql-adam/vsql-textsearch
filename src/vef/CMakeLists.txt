@@ -19,5 +19,11 @@ target_include_directories(vsql_textsearch PRIVATE
 target_link_libraries(vsql_textsearch PRIVATE vts_index)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-  target_compile_options(vsql_textsearch PRIVATE -Wall -Wextra)
+  # The dev SDK's zero-argument function wrapper (detail/func_builder.h)
+  # sets variables it never reads, which -Wall reports on GCC; the shared
+  # extension CI builds with -Werror and treats only include/ as a system
+  # path.
+  target_compile_options(vsql_textsearch PRIVATE -Wall -Wextra
+                         -Wno-unused-but-set-variable
+                         -Wno-unused-but-set-parameter)
 endif()

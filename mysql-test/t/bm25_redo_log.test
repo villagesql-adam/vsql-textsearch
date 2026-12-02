@@ -9,6 +9,10 @@
 # 500 and segments_per_level = 4: level-1 merges at 2000 documents and a
 # level-2 merge at 8000.
 
+# Skipped until villagesql-server#1685 is fixed: on Linux CI the bulk load
+# hangs with the 10M redo log.
+--skip Hangs on a 10M redo log until villagesql-server#1685 is fixed
+
 INSTALL EXTENSION vsql_textsearch;
 
 SELECT @@innodb_redo_log_capacity AS redo_log_capacity;
