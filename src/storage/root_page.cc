@@ -23,6 +23,7 @@
 
 #include "root_page.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <random>
