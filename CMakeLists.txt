@@ -37,8 +37,15 @@ add_subdirectory(src/index)
 
 # The extension (src/vef) needs the VillageSQL SDK. It uses the preview
 # index and storage capabilities, which only the dev ABI headers carry in
-# their current form.
-option(VTS_BUILD_EXTENSION "Build the VillageSQL extension (needs the SDK)" OFF)
+# their current form. It is built by default when an SDK location is given,
+# which is how the shared extension CI configures the build.
+if(VillageSQL_BUILD_DIR OR VillageSQL_SDK_DIR)
+  set(_vts_extension_default ON)
+else()
+  set(_vts_extension_default OFF)
+endif()
+option(VTS_BUILD_EXTENSION "Build the VillageSQL extension (needs the SDK)"
+       ${_vts_extension_default})
 if(VTS_BUILD_EXTENSION)
   set(VSQL_USE_DEV_ABI ON)
   list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
