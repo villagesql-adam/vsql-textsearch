@@ -180,7 +180,8 @@ void end(Index::Cursor *cursor);
 // evaluates bm25_distance() itself for each row a scan returns (select list,
 // ORDER BY), and the score needs the index's analyzer and statistics. These
 // come from a scan of the same query that this thread has open; returns
-// false and sets *error when there is none.
+// false and sets *error when there is none, or when scans of two indexes
+// with that query are open.
 bool standalone_score(std::string_view doc, std::string_view query,
                       double *score, std::string *error);
 
