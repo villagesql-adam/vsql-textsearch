@@ -2,6 +2,15 @@
 
 BM25 full-text search for VillageSQL, as a VEF extension.
 
+## Requirements
+
+- A VillageSQL server built from the `main` branch. The 0.0.8 release does
+  not have the index scan interface (read views and visibility checks)
+  that this extension is built against.
+- `vsql_allow_preview_extensions=ON`, because the extension uses the
+  preview index and storage capabilities. `INSTALL EXTENSION
+  vsql_textsearch` fails without it.
+
 ## Status
 
 The indexing and the text analysis are meant to be complete:
@@ -24,8 +33,17 @@ The column type and the SQL surface are work in progress:
   or a prepared-statement parameter, because the server converts only a
   literal, a parameter or a variable to the column's type. That transport
   is temporary; the filter itself is not (see "Filters").
-- Creating an index on a table that already has rows is not tested yet;
-  every test creates it on an empty table.
+- Create the index on an empty table, then insert. `CREATE INDEX` on a
+  table that already has rows stops the server with an InnoDB assertion
+  (`custom_column.cc: old_index != nullptr`).
+- The tests cover the index search on its own and subqueries with the same
+  query text. Joins and other query shapes are not tested.
+- A bad index option (`WITH (...)`) or a bad filter fails with
+  `ERROR HY000: InnoDB: Custom type operation failed. See server error log
+  for details.` The reason is only in the server error log.
+- A large load can hang a server with a small redo log, such as MTR's 10M
+  default, when the redo log fills (villagesql-server#1685). For large
+  loads, start the server with `--innodb-redo-log-capacity=2G`.
 - The maintenance functions (`bm25_indexes`, `bm25_status`, `bm25_spill`,
   `bm25_merge`) are a temporary interface for testing and inspection. They
   name an index by an internal id (`tablespace:root page`) and check no
@@ -179,8 +197,7 @@ the documents that fit in `--max-bytes` (default 3000) into a
 and compares ids, order and scores with a `vts_beir_eval --max-bytes 3000`
 run. Identical on SciFact (5112 documents, 293763 hits) and NFCorpus (3600
 documents, 129890 hits), on a server started with
-`--innodb-redo-log-capacity=2G`. Use a larger redo log than MTR's 10M default
-for loads like these (see villagesql-server#1685).
+`--innodb-redo-log-capacity=2G`.
 
 ## MTR tests
 
