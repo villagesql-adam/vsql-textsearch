@@ -34,6 +34,7 @@
 #include "fake_trx_oracle.h"
 #include "index/text_index.h"
 #include "index_test_util.h"
+#include "query/text_matcher.h"
 
 namespace vts::index {
 namespace {
@@ -43,8 +44,10 @@ using test::FakeTrxOracle;
 using Rows = std::map<std::string, std::string>;
 
 const std::vector<std::string> kWords = {
-    "apple", "river", "stone",  "cloud", "green", "night",
-    "quick", "silver", "garden", "copper", "winter", "the"};
+    "apple", "river", "stone", "cloud", "green", "night", "quick", "silver",
+    "garden", "copper", "winter", "the",
+    // Prefixes of two or three letters match several of these.
+    "great", "grape", "rival", "stony"};
 
 class Workload {
  public:
@@ -239,20 +242,57 @@ class Workload {
     return q;
   }
 
+  // A filter of phrases, word distances and prefixes over two or three
+  // words, some of them combined with the Boolean operators.
+  std::string random_filter() {
+    auto word = [&] { return kWords[rng_() % kWords.size()]; };
+    auto prefix = [&] { return word().substr(0, 2 + rng_() % 2) + "*"; };
+    switch (rng_() % 6) {
+      case 0:
+        return "\"" + word() + " " + word() + "\"";
+      case 1:
+        return "\"" + word() + " " + word() + " " + word() + "\"";
+      case 2:
+        return word() + " <" + std::to_string(1 + rng_() % 3) + "> " + word();
+      case 3:
+        return word() + " <-> " + prefix();
+      case 4:
+        return word() + " & !\"" + word() + " " + word() + "\"";
+      default:
+        return "\"" + word() + " " + word() + "\" | " + prefix();
+    }
+  }
+
   void check(ReadView view, const Rows &rows, const char *what) {
     const std::string q = random_query();
     const size_t batch = 1 + rng_() % 12;
-    std::unique_ptr<Scan> scan = index_->scan(q, view, batch);
+    // Half the scans have a filter, decided from postings and positions.
+    std::string filter;
+    std::optional<query::TextMatcher> matcher;
+    if (rng_() % 2) {
+      filter = random_filter();
+      std::string error;
+      matcher = query::TextMatcher::parse(analyzer_, filter, &error);
+      ASSERT_TRUE(matcher.has_value()) << filter << ": " << error;
+    }
+    std::unique_ptr<Scan> scan =
+        index_->scan(q, view, batch, matcher ? &matcher->query() : nullptr);
     const std::vector<Hit> hits = test::all_hits(*scan);
     test::expect_ranked(hits);
     for (const Hit &h : hits) {
       const auto row = rows.find(h.pk);
       ASSERT_NE(row, rows.end()) << what << " at step " << step_;
     }
-    ASSERT_EQ(test::canonical(test::pk_scores(hits)),
-              test::expected_hits(*analyzer_, *scan, rows))
-        << what << " at step " << step_ << ", query '" << q << "', batch "
-        << batch;
+    std::vector<test::PkScore> expected =
+        test::expected_hits(*analyzer_, *scan, rows);
+    if (matcher) {
+      std::erase_if(expected, [&](const test::PkScore &e) {
+        return !matcher->matches(rows.at(e.pk));
+      });
+    }
+    ASSERT_EQ(test::canonical(test::pk_scores(hits)), expected)
+        << what << " at step " << step_ << ", query '" << q << "', filter '"
+        << filter << "', batch " << batch;
   }
 
   void check_reader() {
@@ -365,7 +405,7 @@ class Workload {
 
   std::mt19937 rng_;
   int step_ = 0;
-  std::unique_ptr<analysis::Analyzer> analyzer_;
+  std::shared_ptr<const analysis::Analyzer> analyzer_;
   FakeTrxOracle oracle_;
   size_t memtable_max_docs_ = 0;
   size_t segments_per_level_ = 0;

@@ -27,9 +27,11 @@
 //   ids          n x u64, ascending
 //   pk offsets   (n + 1) x u64, then the document keys
 //   postings     per term: a skip table (one entry per block of up to
-//                kBlockSize documents: data offset and length, last local
-//                id, max tf, min norm, count), then the blocks: varint
-//                deltas of local ids and tfs
+//                kBlockSize documents: data offset and length, positions
+//                length, last local id, max tf, min norm, count), then the
+//                blocks: varint deltas of local ids and tfs, followed by
+//                the block's positions (per document, tf varints: the
+//                first position, then deltas), which scoring never reads
 //   dictionary   per term, sorted: u16 size, term, u64 doc freq, u32
 //                blocks, u64 offset of its postings
 //   sparse index every kSparseEvery-th dictionary entry: u16 size, term,
@@ -77,8 +79,9 @@ struct SegmentDoc {
   DocId id = 0;
   DocMeta meta;
   std::string pk;
-  // Sorted, distinct terms with their frequencies.
-  std::vector<std::pair<std::string, uint32_t>> terms;
+  // Sorted, distinct terms with their positions, ascending; a term's
+  // frequency is the number of its positions.
+  std::vector<std::pair<std::string, std::vector<uint32_t>>> terms;
 };
 
 // The bytes of a segment holding docs, which must have ascending ids.

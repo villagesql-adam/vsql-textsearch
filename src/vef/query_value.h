@@ -14,7 +14,6 @@
  * along with this program; if not, see <https://www.gnu.org/licenses/>.
  */
 
-
 // How a search reaches the index today: one value carrying the ranked query
 // text and an optional filter, because a scan gets only one constant
 // argument of its ORDER BY function. bm25_query(text, filter) builds the
@@ -23,8 +22,7 @@
 //   ORDER BY bm25_distance(body, bm25_query('lazy fox', 'fox & !dog'))
 //
 // Only this transport is temporary: the filter's evaluation over postings
-// (index::TextIndex::scan) and the text check (query::TextMatcher) do not
-// depend on it.
+// (index::TextIndex::scan) does not depend on it.
 // TODO(villagesql-indexing): pass the filter as its own argument once the
 // server's KNN path takes more than one constant argument.
 

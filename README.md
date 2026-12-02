@@ -95,18 +95,16 @@ PostgreSQL's tsquery operators: `a & b`, `a | b`, `!a`, grouping, `a b`
 indexed text. The filter narrows what the ranked query finds; it does not
 add rows the ranked query does not find.
 
-The index decides terms, prefixes and the Boolean operators from its
-postings, before scoring, without reading any document. Segments store no
-word positions yet, so for a phrase or word distance the postings only
-establish that a document has all the words; those candidates are read
-from the column store and checked against their text. `bm25_status()`
-counts filtered candidates and those reads (`filter.verified`); reads are
-the cost to bring to zero, by storing positions.
+The index decides the whole filter from its postings, before scoring,
+without reading any document: a phrase or word distance from the positions
+of its words, which the memtable and the segments keep. Scoring never reads
+positions. `bm25_status()` counts the documents a filter considered
+(`filter.candidates`) and those it rejected (`filter.rejected_by_postings`).
 
 Only the way the filter reaches the scan is temporary
 (src/vef/query_value.h). The filter's evaluation over postings
-(src/index/text_index.cc) and the text check (src/query/text_matcher.h) are
-meant to stay once the server can pass the filter as its own argument.
+(src/index/text_index.cc) is meant to stay once the server can pass the
+filter as its own argument.
 
 ## Maintenance (temporary interface)
 

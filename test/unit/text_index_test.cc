@@ -15,13 +15,14 @@
  */
 
 #include "index/text_index.h"
-#include "query/text_matcher.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <map>
 #include <memory>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
@@ -30,6 +31,7 @@
 
 #include "fake_trx_oracle.h"
 #include "index_test_util.h"
+#include "query/text_matcher.h"
 
 namespace vts::index {
 namespace {
@@ -195,7 +197,7 @@ TEST_P(TextIndexTest, QueriesWithoutIndexedTermsFindNothing) {
   EXPECT_EQ(all_hits(*scan).size(), 1u);
 }
 
-TEST_P(TextIndexTest, FilterMatchesTheReferenceAndReadsOnlyForPhrases) {
+TEST_P(TextIndexTest, FilterMatchesTheReference) {
   const std::map<std::string, std::string> texts = {
       {"a", "the quick brown fox jumps over the lazy dog"},
       {"b", "a fox and a dog"},
@@ -212,23 +214,13 @@ TEST_P(TextIndexTest, FilterMatchesTheReferenceAndReadsOnlyForPhrases) {
   ASSERT_NE(english, nullptr) << error;
   const auto view = oracle_.read_view();
 
-  struct Case {
-    const char *filter;
-    bool has_phrase;
-  };
-  for (const Case &c : std::vector<Case>{{"dog", false},
-                                         {"!dog", false},
-                                         {"lazy & !quick", false},
-                                         {"(sleep | jump) & lazy", false},
-                                         {"jum*", false},
-                                         {"!(dog | lazy)", false},
-                                         {"\"lazy dog\"", true},
-                                         {"quick <2> fox", true},
-                                         {"dog & !\"lazy dog\"", true},
-                                         {"the", false}}) {
+  for (const char *filter :
+       {"dog", "!dog", "lazy & !quick", "(sleep | jump) & lazy", "jum*",
+        "!(dog | lazy)", "\"lazy dog\"", "quick <2> fox", "dog & !\"lazy dog\"",
+        "fox <-> jum*", "\"the dog\"", "dog <-> lazy", "lazy <2> fox", "the"}) {
     std::optional<query::TextMatcher> matcher =
-        query::TextMatcher::parse(english, c.filter, &error);
-    ASSERT_TRUE(matcher.has_value()) << c.filter << ": " << error;
+        query::TextMatcher::parse(english, filter, &error);
+    ASSERT_TRUE(matcher.has_value()) << filter << ": " << error;
 
     // Expected: the unfiltered ranking, keeping the documents whose text
     // matches.
@@ -237,46 +229,16 @@ TEST_P(TextIndexTest, FilterMatchesTheReferenceAndReadsOnlyForPhrases) {
       if (matcher->matches(texts.at(h.pk))) expected.push_back(h.pk);
     }
 
-    const KeyFilter verifier = [&](std::string_view key, bool *keep) {
-      *keep = matcher->matches(texts.at(std::string(key)));
-      return Status::ok();
-    };
     const IndexStatus before = index_->status();
     // Batches of one, so every rejected hit makes the scan compute another.
-    std::unique_ptr<Scan> scan = index_->scan("fox dog", view.get(), 1,
-                                              &matcher->query(), verifier);
+    std::unique_ptr<Scan> scan =
+        index_->scan("fox dog", view.get(), 1, &matcher->query());
     std::vector<std::string> got;
     for (const Hit &h : all_hits(*scan)) got.push_back(h.pk);
-    EXPECT_EQ(got, expected) << c.filter;
-
-    const FilterCounts &b = before.filter;
-    const FilterCounts a = index_->status().filter;
-    EXPECT_GT(a.candidates, b.candidates) << c.filter;
-    if (!c.has_phrase) {
-      EXPECT_EQ(a.verified, b.verified) << c.filter << ": read a document";
-    }
+    EXPECT_EQ(got, expected) << filter;
+    EXPECT_GT(index_->status().filter.candidates, before.filter.candidates)
+        << filter;
   }
-}
-
-TEST_P(TextIndexTest, FilterVerifierErrorEndsTheScan) {
-  commit_insert("a", "the lazy dog");
-  std::string error;
-  const std::shared_ptr<const analysis::Analyzer> english =
-      analysis::Analyzer::create("english", &error);
-  std::optional<query::TextMatcher> matcher =
-      query::TextMatcher::parse(english, "\"lazy dog\"", &error);
-  ASSERT_TRUE(matcher.has_value()) << error;
-  const auto view = oracle_.read_view();
-  const KeyFilter fail = [](std::string_view, bool *) {
-    return Status::error("verifier failed");
-  };
-  std::unique_ptr<Scan> scan =
-      index_->scan("dog", view.get(), 100, &matcher->query(), fail);
-  Hit hit;
-  bool eof = false;
-  const Status s = scan->next(&hit, &eof);
-  EXPECT_FALSE(s.is_ok());
-  EXPECT_EQ(s.message(), "verifier failed");
 }
 
 TEST_P(TextIndexTest, DocumentsWithoutTermsCountInStatistics) {
@@ -1345,6 +1307,174 @@ TEST(TextIndexSpillTest, CrashAtEveryStepOfASpill) {
                       reopened->memtable_docs() == 0;
   }
   EXPECT_TRUE(spilled_cleanly);
+}
+
+// Storage whose reads fail once a set number of them has succeeded.
+class FailingReads final : public Storage {
+ public:
+  void fail_after(uint64_t n) {
+    armed_ = true;
+    reads_left_ = n;
+  }
+  void disarm() { armed_ = false; }
+
+  Status create_blob(BlobId *id) override { return inner_.create_blob(id); }
+  Status drop_blob(BlobId id) override { return inner_.drop_blob(id); }
+  Status append(BlobId id, std::string_view bytes) override {
+    return inner_.append(id, bytes);
+  }
+  Status overwrite(BlobId id, uint64_t offset,
+                   std::string_view bytes) override {
+    return inner_.overwrite(id, offset, bytes);
+  }
+  Status read(BlobId id, uint64_t offset, size_t length,
+              std::string *out) const override {
+    if (armed_) {
+      if (reads_left_ == 0) return Status::error("read failed");
+      reads_left_--;
+    }
+    return inner_.read(id, offset, length, out);
+  }
+  Status size(BlobId id, uint64_t *size) const override {
+    return inner_.size(id, size);
+  }
+  Status list_blobs(std::vector<BlobId> *blobs) const override {
+    return inner_.list_blobs(blobs);
+  }
+  Status read_manifest(std::string *manifest) const override {
+    return inner_.read_manifest(manifest);
+  }
+  Status write_manifest(std::string_view manifest) override {
+    return inner_.write_manifest(manifest);
+  }
+
+ private:
+  MemoryStorage inner_;
+  bool armed_ = false;
+  mutable uint64_t reads_left_ = 0;
+};
+
+// An index of several merged segments and a memtable, with posting lists
+// longer than one block and words that share a prefix.
+class TextIndexFilterTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    std::string error;
+    analyzer_ = analysis::Analyzer::create("simple", &error);
+    ASSERT_NE(analyzer_, nullptr) << error;
+    IndexOptions options;
+    options.memtable_max_docs = 64;
+    options.segments_per_level = 2;
+    ASSERT_TRUE(
+        TextIndex::open(analyzer_.get(), options, &storage_, &oracle_, &index_)
+            .is_ok());
+    const std::vector<std::string> words = {"fox",  "jumps", "jumper", "jumped",
+                                            "lazy", "dog",   "the"};
+    std::mt19937 rng(5);
+    for (int i = 0; i < 600; i++) {
+      std::string text;
+      const int n = 3 + static_cast<int>(rng() % 8);
+      for (int w = 0; w < n; w++) {
+        if (w > 0) text += " ";
+        text += words[rng() % words.size()];
+      }
+      const std::string pk = "k" + std::to_string(i);
+      texts_[pk] = text;
+      const TrxId t = oracle_.begin();
+      ASSERT_TRUE(index_->insert(text, pk, t).is_ok());
+      oracle_.end(t);
+    }
+    ASSERT_GT(index_->segment_count(), 1u);
+    ASSERT_GT(index_->memtable_docs(), 0u);
+    // A merged segment whose common words' postings span several blocks.
+    uint64_t largest = 0;
+    for (const SegmentStatus &seg : index_->status().segments) {
+      largest = std::max(largest, seg.docs);
+    }
+    ASSERT_GT(largest, 2 * kBlockSize);
+  }
+
+  // The rows the scan must return: the unfiltered ranking, keeping the rows
+  // whose text matches the filter.
+  std::vector<std::string> expected(const query::TextMatcher &matcher,
+                                    ReadView view) {
+    std::vector<std::string> out;
+    for (const Hit &h : all_hits(*index_->scan(kQuery, view, 1000))) {
+      if (matcher.matches(texts_.at(h.pk))) out.push_back(h.pk);
+    }
+    return out;
+  }
+
+  static constexpr const char *kQuery = "fox dog lazy jumps jumper jumped";
+
+  std::shared_ptr<const analysis::Analyzer> analyzer_;
+  FakeTrxOracle oracle_;
+  FailingReads storage_;
+  std::unique_ptr<TextIndex> index_;
+  std::map<std::string, std::string> texts_;
+};
+
+TEST_F(TextIndexFilterTest, PhrasesMatchTheReferenceAcrossBlocks) {
+  const auto view = oracle_.read_view();
+  for (const char *filter :
+       {"\"lazy dog\"", "fox <-> jum*", "jum* <-> jum*", "jum* <2> fox",
+        "!\"fox jumps\"", "dog & !(jum* <-> jum*)",
+        "fox <-> jum* | lazy <-> lazy"}) {
+    std::string error;
+    std::optional<query::TextMatcher> matcher =
+        query::TextMatcher::parse(analyzer_, filter, &error);
+    ASSERT_TRUE(matcher.has_value()) << filter << ": " << error;
+    const std::vector<std::string> want = expected(*matcher, view.get());
+    EXPECT_FALSE(want.empty()) << filter;
+    std::unique_ptr<Scan> scan = index_->scan(
+        kQuery, view.get(), 1 + want.size() / 7, &matcher->query());
+    std::vector<std::string> got;
+    for (const Hit &h : all_hits(*scan)) got.push_back(h.pk);
+    EXPECT_EQ(got, want) << filter;
+  }
+}
+
+// A read that fails while a filter is decided ends the scan with an error;
+// it never changes which rows the scan returns, also under a NOT.
+TEST_F(TextIndexFilterTest, ReadErrorInAFilterNeverReturnsWrongRows) {
+  const auto view = oracle_.read_view();
+  for (const char *filter :
+       {"\"lazy dog\"", "!\"lazy dog\"", "!(fox <-> jum*) & dog"}) {
+    std::string error;
+    std::optional<query::TextMatcher> matcher =
+        query::TextMatcher::parse(analyzer_, filter, &error);
+    ASSERT_TRUE(matcher.has_value()) << filter << ": " << error;
+    const std::vector<std::string> want = expected(*matcher, view.get());
+    bool failed = false;
+    bool completed = false;
+    for (uint64_t n = 0; !completed; n++) {
+      ASSERT_LT(n, 100000u) << filter;
+      storage_.fail_after(n);
+      std::unique_ptr<Scan> scan =
+          index_->scan(kQuery, view.get(), 50, &matcher->query());
+      std::vector<std::string> got;
+      Status s;
+      while (true) {
+        Hit hit;
+        bool eof = false;
+        s = scan->next(&hit, &eof);
+        if (!s.is_ok() || eof) break;
+        got.push_back(hit.pk);
+      }
+      storage_.disarm();
+      if (!s.is_ok()) {
+        failed = true;
+        // What came before the error is a prefix of the right answer.
+        ASSERT_LE(got.size(), want.size()) << filter << " after " << n;
+        EXPECT_TRUE(std::equal(got.begin(), got.end(), want.begin()))
+            << filter << " after " << n << " reads";
+      } else {
+        completed = true;
+        EXPECT_EQ(got, want) << filter << " after " << n << " reads";
+      }
+    }
+    EXPECT_TRUE(failed) << filter;
+  }
 }
 
 }  // namespace

@@ -93,15 +93,12 @@ struct SegmentStatus {
 };
 
 // What filtered scans did since the index was opened. A candidate is a
-// document a filtered scan considered; postings alone decide most of them.
-// Only a document postings cannot decide (a phrase whose words it all has)
-// is read and checked through the scan's verifier: those reads are the
-// cost to keep down.
+// document a filtered scan considered; postings decide every one of them,
+// phrases and word distances from their positions, without reading a
+// document.
 struct FilterCounts {
   uint64_t candidates = 0;
   uint64_t rejected_by_postings = 0;
-  uint64_t verified = 0;  // documents read to check them
-  uint64_t rejected_by_verifier = 0;
 };
 
 struct IndexStatus {
@@ -129,12 +126,6 @@ struct Hit {
 };
 
 class TextIndex;
-
-// Checks a hit that postings could not decide, given its document key: sets
-// *keep, or returns an error, which ends the scan. Called for hits in score
-// order, outside the index's latch, so it may read the document from
-// elsewhere.
-using KeyFilter = std::function<Status(std::string_view key, bool *keep)>;
 
 // A ranked scan: every version visible to the reader that contains a query
 // term, by score descending, then by document ascending. The statistics,
@@ -167,28 +158,30 @@ class Scan {
   };
   struct FilterNode {
     query::Node::Kind kind;
-    size_t leaf = 0;                    // kTerm
-    std::vector<size_t> phrase_leaves;  // kPhrase
-    std::vector<FilterNode> children;   // kAnd, kOr, kNot
+    size_t leaf = 0;                       // kTerm
+    std::vector<size_t> phrase_leaves;     // kPhrase
+    std::vector<uint32_t> phrase_offsets;  // kPhrase, from the first word
+    std::vector<FilterNode> children;      // kAnd, kOr, kNot
   };
-  // What postings say about a document: it does not match, it matches, or
-  // it has every word of a phrase it needs and must be checked.
-  enum class Decision { kNo, kYes, kCheck };
+  // What the batch's leaf cursors say about one document. Documents are
+  // asked about in ascending order.
+  struct LeafProbe {
+    // Whether a leaf's terms occur in the document.
+    std::function<bool(size_t leaf, DocId doc)> contains;
+    // Appends the positions of a leaf's terms in the document, ascending;
+    // false if they could not be read (the cursor records the error).
+    std::function<bool(size_t leaf, DocId doc, std::vector<uint32_t> *out)>
+        positions;
+  };
 
   Scan(const TextIndex *index, const TrxOracle *oracle, ReadView read_view,
-       size_t batch, KeyFilter verifier)
-      : index_(index),
-        oracle_(oracle),
-        read_view_(read_view),
-        batch_(batch),
-        verifier_(std::move(verifier)) {}
+       size_t batch)
+      : index_(index), oracle_(oracle), read_view_(read_view), batch_(batch) {}
 
   bool visible(const DocMeta &meta) const;
   Status refill();
-  // What postings say about doc, through contains(leaf, doc), which tests
-  // the batch's leaf cursors; called for documents in ascending order.
-  Decision decide(const FilterNode &node, DocId doc,
-                  const std::function<bool(size_t, DocId)> &contains) const;
+  // Whether doc matches node, from the batch's leaf cursors.
+  bool matches(const FilterNode &node, DocId doc, const LeafProbe &probe) const;
 
   const TextIndex *index_;
   const TrxOracle *oracle_;
@@ -196,9 +189,6 @@ class Scan {
   size_t batch_;
   std::optional<FilterNode> filter_;
   std::vector<FilterLeaf> filter_leaves_;
-  KeyFilter verifier_;
-  // Documents of the current batch that postings could not decide.
-  std::unordered_set<DocId> to_verify_;
   // Set if the scan could not be set up; next() returns it.
   Status init_error_;
 
@@ -253,23 +243,17 @@ class TextIndex {
   // computed batch at a time.
   //
   // With a filter, only documents that match it are returned, still in score
-  // order with the same scores. Terms, prefixes and the Boolean operators
-  // are decided from postings, before scoring. A phrase or word distance is
-  // decided from postings as far as they can (all its words present); such
-  // hits are then passed to verifier, which must check them against the
-  // document's text. Without a verifier they are returned unchecked.
-  std::unique_ptr<Scan> scan(std::string_view query_text, ReadView read_view,
-                             size_t batch = 100,
-                             const query::BooleanQuery *filter = nullptr,
-                             KeyFilter verifier = {}) const {
-    return scan(query_text, read_view, *oracle_, batch, filter,
-                std::move(verifier));
+  // order with the same scores. The filter is decided from postings before
+  // scoring, a phrase or word distance from the positions of its words.
+  std::unique_ptr<Scan> scan(
+      std::string_view query_text, ReadView read_view, size_t batch = 100,
+      const query::BooleanQuery *filter = nullptr) const {
+    return scan(query_text, read_view, *oracle_, batch, filter);
   }
   // oracle must outlive the scan; filter is copied.
   std::unique_ptr<Scan> scan(std::string_view query_text, ReadView read_view,
                              const TrxOracle &oracle, size_t batch,
-                             const query::BooleanQuery *filter = nullptr,
-                             KeyFilter verifier = {}) const;
+                             const query::BooleanQuery *filter = nullptr) const;
 
   // For a locking read: true if hit is the row's current version, given the
   // transaction that last changed the row (read after locking it).
@@ -292,12 +276,14 @@ class TextIndex {
   friend class Scan;
 
   // The postings of term in the segments and the memtable, as a scan uses
-  // them; *df gets its document frequency. Needs the latch.
-  Status term_sources_locked(std::string_view term, Scan::TermSources *out,
-                             uint64_t *df) const;
-  // A filter leaf for term, or for every term starting with it.
+  // them, the memtable's with positions if asked; *df gets its document
+  // frequency. Needs the latch.
+  Status term_sources_locked(std::string_view term, bool with_positions,
+                             Scan::TermSources *out, uint64_t *df) const;
+  // A filter leaf for term, or for every term starting with it; a phrase
+  // word's leaf needs positions.
   Status filter_leaf_locked(const std::string &term, bool prefix,
-                            Scan::FilterLeaf *out) const;
+                            bool with_positions, Scan::FilterLeaf *out) const;
   // Compiles node into out, adding its leaves to scan.
   Status compile_filter_locked(const query::Node &node, Scan *scan,
                                Scan::FilterNode *out) const;
@@ -313,8 +299,10 @@ class TextIndex {
     struct Entry {
       DocId doc;
       uint32_t tf;
+      size_t first_position;  // the tf positions start here in positions
     };
     std::vector<Entry> postings;  // ascending doc, dead docs included
+    std::vector<uint32_t> positions;
     uint64_t live_doc_freq = 0;
   };
 
@@ -381,8 +369,6 @@ class TextIndex {
   // FilterCounts, updated by scans.
   mutable std::atomic<uint64_t> filter_candidates_{0};
   mutable std::atomic<uint64_t> filter_rejected_by_postings_{0};
-  mutable std::atomic<uint64_t> filter_verified_{0};
-  mutable std::atomic<uint64_t> filter_rejected_by_verifier_{0};
 };
 
 }  // namespace vts::index
