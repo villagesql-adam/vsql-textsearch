@@ -24,7 +24,7 @@ The indexing and the text analysis are meant to be complete:
 The column type and the SQL surface are work in progress:
 
 - Text is indexed only in a `DOC(n)` column, a type of this extension, of
-  at most 12000 bytes. VARCHAR and TEXT columns are not supported yet.
+  at most 16303 bytes. VARCHAR and TEXT columns are not supported yet.
 - A search is `ORDER BY bm25_distance(column, 'query') LIMIT n`, served by
   the index, and `bm25_distance` works only in a query the index serves. A
   Boolean filter rides along inside the query argument,
@@ -73,10 +73,14 @@ the same query text are open, as for a row of one index scored inside a
 subquery ordered on the other: the score cannot tell which index's
 statistics to use.
 
-`DOC(n)` is text of up to `n` bytes of UTF-8, `n` from 1 to 12000. The
+`DOC(n)` is text of up to `n` bytes of UTF-8, `n` from 1 to 16303. The
 extension keeps DOC values in its own column store, in fixed-size records
 of `n + 2` bytes, and the row holds a reference to the value. Choose `n`
 near the longest expected document: every value takes the full record.
+
+16303 is the largest value that fits in one 16 KB storage page. Split a
+longer document into chunks, one row each. A `DOC(n)` with `n` up to 8144
+fits at least two values to a page.
 
 The bm25 index keys its documents by those column references (the server
 maps a reference to its row) and keeps no copy of the text. The column

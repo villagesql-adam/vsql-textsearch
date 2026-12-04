@@ -36,8 +36,26 @@ DROP TABLE d;
 # Lengths out of range
 CREATE TABLE d (id INT PRIMARY KEY, body DOC(0));
 ERROR 42000: Invalid length '0' for type 'vsql_textsearch.DOC' near 'DOC(0))' at line 1
-CREATE TABLE d (id INT PRIMARY KEY, body DOC(12001));
-ERROR 42000: DOC length must be in 1..12000, got 12001 near 'DOC(12001))' at line 1
+CREATE TABLE d (id INT PRIMARY KEY, body DOC(16304));
+ERROR 42000: DOC length must be in 1..16303, got 16304; split longer documents into chunks near 'DOC(16304))' at line 1
+# The largest length, one value per 16 KB column store page
+CREATE TABLE d (id INT PRIMARY KEY, body DOC(16303));
+CREATE INDEX idx_body ON d (body) USING EXTENDED(vsql_textsearch.bm25);
+SET @fox = CONCAT('fox ', REPEAT('x', 16299));
+SET @dog = CONCAT('dog ', REPEAT('y', 16299));
+INSERT INTO d VALUES (1, @fox);
+INSERT INTO d VALUES (2, @dog);
+# The value reads back whole
+len	same
+16303	1
+# Expected: 1
+SELECT id FROM d ORDER BY bm25_distance(body, 'fox') LIMIT 1;
+id
+1
+SET @over = CONCAT(@fox, 'x');
+INSERT INTO d VALUES (3, @over);
+ERROR HY000: DOC: text longer than the column's length
+DROP TABLE d;
 #
 # Ranked search
 #

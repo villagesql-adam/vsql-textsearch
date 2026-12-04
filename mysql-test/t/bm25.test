@@ -29,7 +29,26 @@ DROP TABLE d;
 --error ER_PARSE_ERROR
 CREATE TABLE d (id INT PRIMARY KEY, body DOC(0));
 --error ER_PARSE_ERROR
-CREATE TABLE d (id INT PRIMARY KEY, body DOC(12001));
+CREATE TABLE d (id INT PRIMARY KEY, body DOC(16304));
+
+--echo # The largest length, one value per 16 KB column store page
+CREATE TABLE d (id INT PRIMARY KEY, body DOC(16303));
+CREATE INDEX idx_body ON d (body) USING EXTENDED(vsql_textsearch.bm25);
+SET @fox = CONCAT('fox ', REPEAT('x', 16299));
+SET @dog = CONCAT('dog ', REPEAT('y', 16299));
+INSERT INTO d VALUES (1, @fox);
+INSERT INTO d VALUES (2, @dog);
+--echo # The value reads back whole
+--let $got = query_get_value(SELECT body FROM d WHERE id = 1, body, 1)
+--disable_query_log
+--eval SELECT LENGTH('$got') AS len, '$got' = @fox AS same
+--enable_query_log
+--echo # Expected: 1
+SELECT id FROM d ORDER BY bm25_distance(body, 'fox') LIMIT 1;
+SET @over = CONCAT(@fox, 'x');
+--error 3219
+INSERT INTO d VALUES (3, @over);
+DROP TABLE d;
 
 --echo #
 --echo # Ranked search
