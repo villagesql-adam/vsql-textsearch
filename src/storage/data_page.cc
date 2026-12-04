@@ -34,57 +34,43 @@ namespace vts::doc_store {
 using vsql::preview_storage::Error;
 
 // Helper function to convert bits to bytes (ceiling division)
-inline uint32_t bits_to_bytes_ceil(uint32_t bits) { return (bits + 7) >> 3; }
+constexpr uint32_t bits_to_bytes_ceil(uint32_t bits) { return (bits + 7) >> 3; }
+
+// The most records of rec_size bytes that fit in available bytes together
+// with their free bitmap. Counting down from the bitmap-free estimate always
+// ends on a count whose own bitmap fits.
+constexpr uint32_t max_recs(uint32_t available, uint32_t rec_size) {
+  uint32_t n = available / rec_size;
+  while (n > 0 &&
+         n * rec_size + bits_to_bytes_ceil(n * DataPage::BITS_PER_RECORD) >
+             available) {
+    n--;
+  }
+  return n;
+}
+
+// A 16 KB page has 16318 bytes for records and bitmap. 13 records of 1255
+// bytes fill 16315 of them and need a 4-byte bitmap, so only 12 fit; one
+// record of 16318 bytes leaves no room for its bitmap byte.
+static_assert(max_recs(16318, 1255) == 12);
+static_assert(max_recs(16318, 16318) == 0);
+static_assert(max_recs(16318, 16317) == 1);
 
 void DataPage::init(Space::Ref space_ref, uint16_t col_len) {
   // Calculate record size: trx ref + delete trx ref + column data
   m_rec_size = REC_HEADER_SIZE + col_len;
 
-  // Calculate maximum number of records that can fit in the page
-  // This requires an iterative approach since bitmap size depends on num_recs
   uint32_t page_size = Page::get_size(space_ref);
   uint32_t available_space = page_size - FREE_BITMAP_OFF - Page::TRAILER_SIZE;
 
-  // Validate we have minimum space for at least one record
-  if (available_space < m_rec_size) {
-    m_max_num_recs = 0;
-    m_free_bitmap_size = 0;
-    m_first_rec_offset = FREE_BITMAP_OFF;
-    return;
-  }
-
-  // Start with conservative estimate (no bitmap)
-  uint16_t estimated_max_recs =
-      static_cast<uint16_t>(available_space / m_rec_size);
-
-  // Iteratively refine to account for bitmap space with safety counter
-  uint16_t prev_max_recs = 0;
-  uint16_t iterations = 0;
-  constexpr uint16_t MAX_ITERATIONS = 10;
-
-  while (estimated_max_recs != prev_max_recs && iterations < MAX_ITERATIONS) {
-    prev_max_recs = estimated_max_recs;
-    iterations++;
-
-    // Calculate bitmap size for current estimate
-    // Bitmap uses BITS_PER_RECORD (2) bits per record
-    m_free_bitmap_size = static_cast<Page::Offset>(
-        bits_to_bytes_ceil(estimated_max_recs * BITS_PER_RECORD));
-
-    // Recalculate max records with bitmap space accounted for
-    uint32_t space_for_records = available_space - m_free_bitmap_size;
-    estimated_max_recs = static_cast<uint16_t>(space_for_records / m_rec_size);
-  }
-
   // Cap at the maximum slot index encode_column_ref()/decode_column_ref()
-  // can represent, recomputing the bitmap size to match the capped count.
-  if (estimated_max_recs > MAX_SLOT_INDEX + 1) {
-    estimated_max_recs = MAX_SLOT_INDEX + 1;
-    m_free_bitmap_size = static_cast<Page::Offset>(
-        bits_to_bytes_ceil(estimated_max_recs * BITS_PER_RECORD));
-  }
+  // can represent.
+  uint32_t num_recs = max_recs(available_space, m_rec_size);
+  if (num_recs > MAX_SLOT_INDEX + 1) num_recs = MAX_SLOT_INDEX + 1;
 
-  m_max_num_recs = estimated_max_recs;
+  m_max_num_recs = static_cast<uint16_t>(num_recs);
+  m_free_bitmap_size = static_cast<Page::Offset>(
+      bits_to_bytes_ceil(num_recs * BITS_PER_RECORD));
   m_first_rec_offset = FREE_BITMAP_OFF + m_free_bitmap_size;
 
   assert(m_max_num_recs <= MAX_SLOT_INDEX + 1);
