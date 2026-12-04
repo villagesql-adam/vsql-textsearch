@@ -42,6 +42,7 @@
 
 #include "analysis/analyzer.h"
 #include "index/text_index.h"
+#include "storage/data_page.h"
 #include "vef/page_storage.h"
 
 namespace vts::vef {
@@ -59,11 +60,23 @@ inline constexpr uint32_t kFnBm25Distance = 1;
 // keeps fixed-size records, so every value of a column has the same length.
 inline constexpr size_t kDocLengthBytes = 2;
 
-// The largest n: one value per column store page with 16 KB pages.
+// InnoDB's default page size. The server also allows 4, 8, 32 and 64 KB,
+// chosen at --initialize, and the SDK has no constant for the default.
+inline constexpr size_t kPageBytes = 16384;
+
+// The largest n: one value fills a 16 KB column store data page. A data
+// page that holds one record (DataPage::max_col_len) spends
+//   page header and data page fields  DataPage::FREE_BITMAP_OFF    58
+//   free bitmap, 2 bits per record    (2 + 7) / 8                    1
+//   record header (two trx refs)      DataPage::REC_HEADER_SIZE     12
+//   the value                         kDocLengthBytes + n        2 + n
+//   page trailer                      Page::TRAILER_SIZE             8
+// so n = 16384 - 58 - 1 - 12 - 2 - 8 = 16303.
 // TODO(villagesql-indexing): larger values need chained records in the
 // column store, and the server keeps a column-store value in the row buffer,
 // which limits it to 64 KB.
-inline constexpr size_t kMaxDocBytes = 12000;
+inline constexpr size_t kMaxDocBytes =
+    doc_store::DataPage::max_col_len(kPageBytes) - kDocLengthBytes;
 
 // The text of a stored DOC value; false if it is not one.
 inline bool doc_text(const unsigned char *data, size_t length,

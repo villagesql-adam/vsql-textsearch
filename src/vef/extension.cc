@@ -64,7 +64,9 @@ struct DocParams {
 bool doc_length_valid(int64_t n, char *error_msg) {
   if (n < 1 || n > static_cast<int64_t>(kMaxDocBytes)) {
     snprintf(error_msg, VEF_MAX_ERROR_LEN,
-             "DOC length must be in 1..%zu, got %" PRId64, kMaxDocBytes, n);
+             "DOC length must be in 1..%zu, got %" PRId64
+             "; split longer documents into chunks",
+             kMaxDocBytes, n);
     return false;
   }
   return true;

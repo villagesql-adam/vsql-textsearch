@@ -116,6 +116,14 @@ public:
   static constexpr Page::Offset FREE_BITMAP_OFF =
       NUM_FREE_RECS_OFF + NUM_FREE_RECS_LEN;
 
+  // The largest column length init() fits on a page of page_size bytes:
+  // the page fields up to the bitmap, a one-record bitmap, one record
+  // header, and the trailer leave the rest for the column data.
+  static constexpr uint32_t max_col_len(uint32_t page_size) {
+    return page_size - FREE_BITMAP_OFF - (BITS_PER_RECORD + 7) / 8 -
+           REC_HEADER_SIZE - Page::TRAILER_SIZE;
+  }
+
   // Compile-time validation of offset calculations
   // Sentinel value for invalid slot number
   static constexpr uint16_t INVALID_SLOT = 0xFFFF;
