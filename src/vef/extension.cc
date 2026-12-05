@@ -222,7 +222,8 @@ void bm25_distance_impl(CustomArg doc, BinaryArg query, RealResult out) {
 
 // bm25_score(pk, query): the score the bm25 scan with this query text ranked
 // the row with this primary key by, without reading its document. Higher is
-// better (it is -bm25_distance).
+// better (it is -bm25_distance). Supports a primary key of one signed
+// integer column only.
 void bm25_score_impl(IntArg pk, BinaryArg query, RealResult out) {
   if (pk.is_null() || query.is_null()) {
     out.set_null();

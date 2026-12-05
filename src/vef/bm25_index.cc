@@ -127,8 +127,9 @@ bool key_ref_of(const Index &index, const KeyPartData &key,
 // The primary key in a document key, when it is one integer column of at
 // most 8 bytes. InnoDB stores a signed integer big-endian with the sign bit
 // flipped.
-// TODO(villagesql): an unsigned key is read as signed; the index does not
-// know the key's type.
+// TODO(villagesql): an unsigned key is read as signed, because the index
+// does not know the key's type, so bm25_score supports signed integer keys
+// only (see README).
 bool pk_int_of(std::string_view key, int64_t *out) {
   if (key.size() < 10) return false;
   const uint32_t len = (static_cast<uint8_t>(key[8]) << 8) |
@@ -698,7 +699,8 @@ bool score_by_pk(int64_t pk, std::string_view query, double *score,
   if (found == nullptr) {
     *error =
         "bm25_score() found no score: the row was not returned by an open "
-        "bm25 scan with the same query text";
+        "bm25 scan with the same query text, or the table's primary key is "
+        "not a single signed integer column";
     return false;
   }
   *score = value;
