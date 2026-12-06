@@ -104,7 +104,30 @@ struct Cursor {
   double bound;  // highest score this term gives any document
   size_t index;  // position in the caller's term list
   DocId doc;     // postings->doc(), refreshed after each move
+  // The last block_info answer: the block holding the first document >=
+  // block_from, which ends at block_last and gives at most block_score. Any
+  // target in [block_from, block_last] has the same answer.
+  DocId block_from = kNoMoreDocs;
+  DocId block_last = 0;
+  double block_score = 0.0;
 };
+
+// Adds the bound of c's block for target to *bound and lowers *next_doc to
+// the document after that block. Adds nothing if c has no document >= target.
+void add_block_bound(Cursor &c, DocId target, double *bound, DocId *next_doc,
+                     TopKStats &s) {
+  if (target < c.block_from || target > c.block_last) {
+    s.block_lookups++;
+    PostingCursor::BlockInfo block;
+    if (!c.postings->block_info(target, &block)) return;
+    c.block_from = target;
+    c.block_last = block.last_doc;
+    c.block_score = c.scorer->score(block.max_tf, block.min_norm);
+  }
+  s.block_bounds++;
+  *bound += c.block_score;
+  *next_doc = std::min(*next_doc, c.block_last + 1);
+}
 
 bool cursor_before(const Cursor &a, const Cursor &b) {
   return a.doc < b.doc || (a.doc == b.doc && a.index < b.index);
@@ -182,10 +205,7 @@ std::vector<ScoredDoc> top_k_block_max_wand(
     DocId next_doc =
         pivot + 1 < cursors.size() ? cursors[pivot + 1].doc : kNoMoreDocs;
     for (size_t i = 0; i <= pivot; i++) {
-      PostingCursor::BlockInfo block;
-      if (!cursors[i].postings->block_info(pivot_doc, &block)) continue;
-      block_bound += cursors[i].scorer->score(block.max_tf, block.min_norm);
-      next_doc = std::min(next_doc, block.last_doc + 1);
+      add_block_bound(cursors[i], pivot_doc, &block_bound, &next_doc, s);
     }
 
     if (may_beat(block_bound, threshold)) {
