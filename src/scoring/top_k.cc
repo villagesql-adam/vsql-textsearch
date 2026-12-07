@@ -34,19 +34,16 @@ bool may_beat(double bound, double threshold) {
   return bound + kRelativeSlack * std::max(1.0, std::fabs(bound)) > threshold;
 }
 
-// A function object rather than a function, so the heap and sort routines
-// inline it.
-struct RanksBefore {
-  bool operator()(const ScoredDoc &a, const ScoredDoc &b) const {
-    return a.score > b.score || (a.score == b.score && a.doc < b.doc);
-  }
-};
-constexpr RanksBefore ranks_before;
-
-// The k best documents seen so far; the worst of them is at the front.
+// The k best documents seen so far. The heap holds 16-byte entries, a score
+// and a slot; the slot's document and location are kept in side arrays, so a
+// heap step moves only the entry. The worst entry is at the front.
 class TopK {
  public:
-  explicit TopK(size_t k) : k_(k) { heap_.reserve(k); }
+  explicit TopK(size_t k) : k_(k) {
+    heap_.reserve(k);
+    docs_.reserve(k);
+    locations_.reserve(k);
+  }
 
   // Score a new document must beat to enter: documents arrive in ascending
   // order, so one that only ties the current worst ranks after it.
@@ -55,30 +52,70 @@ class TopK {
                              : heap_.front().score;
   }
 
-  // Whether offer(d) would keep d.
-  bool would_enter(const ScoredDoc &d) const {
-    return heap_.size() < k_ || ranks_before(d, heap_.front());
+  // Whether offer() would keep doc with this score.
+  bool would_enter(DocId doc, double score) const {
+    if (heap_.size() < k_) return true;
+    const Entry &worst = heap_.front();
+    return score > worst.score ||
+           (score == worst.score && doc < docs_[worst.slot]);
   }
 
-  void offer(const ScoredDoc &d) {
+  // Adds doc, replacing the worst entry when full. Call only when
+  // would_enter(doc, score) is true.
+  void offer(DocId doc, double score, DocLocation location) {
+    const RanksBefore before{docs_.data()};
     if (heap_.size() < k_) {
-      heap_.push_back(d);
-      std::push_heap(heap_.begin(), heap_.end(), ranks_before);
-    } else if (ranks_before(d, heap_.front())) {
-      std::pop_heap(heap_.begin(), heap_.end(), ranks_before);
-      heap_.back() = d;
-      std::push_heap(heap_.begin(), heap_.end(), ranks_before);
+      const auto slot = static_cast<uint32_t>(docs_.size());
+      docs_.push_back(doc);
+      locations_.push_back(location);
+      heap_.push_back(Entry{score, slot});
+      std::push_heap(heap_.begin(), heap_.end(), before);
+      return;
     }
+    std::pop_heap(heap_.begin(), heap_.end(), before);
+    const uint32_t slot = heap_.back().slot;
+    docs_[slot] = doc;
+    locations_[slot] = location;
+    heap_.back() = Entry{score, slot};
+    std::push_heap(heap_.begin(), heap_.end(), before);
   }
 
   std::vector<ScoredDoc> take() {
-    std::sort(heap_.begin(), heap_.end(), ranks_before);
-    return std::move(heap_);
+    std::vector<ScoredDoc> out;
+    out.reserve(heap_.size());
+    for (const Entry &e : heap_) {
+      out.push_back(ScoredDoc{docs_[e.slot], e.score, locations_[e.slot]});
+    }
+    std::sort(out.begin(), out.end(),
+              [](const ScoredDoc &a, const ScoredDoc &b) {
+                return a.score > b.score ||
+                       (a.score == b.score && a.doc < b.doc);
+              });
+    heap_.clear();
+    return out;
   }
 
  private:
+  struct Entry {
+    double score;
+    uint32_t slot;
+  };
+  static_assert(sizeof(Entry) == 16);
+
+  // A function object rather than a function, so the heap routines inline
+  // it. Equal scores compare the documents.
+  struct RanksBefore {
+    const DocId *docs;
+    bool operator()(const Entry &a, const Entry &b) const {
+      return a.score > b.score ||
+             (a.score == b.score && docs[a.slot] < docs[b.slot]);
+    }
+  };
+
   size_t k_;
-  std::vector<ScoredDoc> heap_;
+  std::vector<Entry> heap_;
+  std::vector<DocId> docs_;
+  std::vector<DocLocation> locations_;
 };
 
 // Adds up the contributions of the terms positioned on one document, always
@@ -228,13 +265,13 @@ std::vector<ScoredDoc> top_k_block_max_wand(
           sum.add(cursors[i].index, cursors[i].scorer->score(p.tf(), p.norm()));
         }
         s.docs_scored++;
-        const ScoredDoc d{pivot_doc, sum.take(),
-                          cursors[0].postings->location()};
-        if (top.would_enter(d)) {
+        const double score = sum.take();
+        if (top.would_enter(pivot_doc, score)) {
+          const DocLocation location = cursors[0].postings->location();
           if (accept) s.filter_calls++;
-          if (!accept || accept(pivot_doc, d.location)) {
+          if (!accept || accept(pivot_doc, location)) {
             s.docs_offered++;
-            top.offer(d);
+            top.offer(pivot_doc, score, location);
           }
         }
         for (size_t i = 0; i <= pivot; i++) cursors[i].postings->next();
@@ -296,7 +333,8 @@ std::vector<ScoredDoc> top_k_exhaustive(const std::vector<ScoringTerm> &terms,
     }
     if (accepted) {
       s.docs_scored++;
-      top.offer(ScoredDoc{doc, sum.take(), location});
+      const double score = sum.take();
+      if (top.would_enter(doc, score)) top.offer(doc, score, location);
     }
   }
   return top.take();
