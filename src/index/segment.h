@@ -63,6 +63,13 @@
 #include "index/trx_oracle.h"
 #include "scoring/posting_cursor.h"
 
+namespace vts::scoring {
+class TermScorer;
+namespace wand {
+class Search;
+}  // namespace wand
+}  // namespace vts::scoring
+
 namespace vts::index {
 
 using scoring::DocId;
@@ -160,8 +167,21 @@ class Segment : public std::enable_shared_from_this<Segment> {
   std::unique_ptr<scoring::PostingCursor> cursor(const TermInfo &info,
                                                  std::string *error) const;
 
+  // One query term that occurs in the segment.
+  struct SearchTerm {
+    TermInfo info;
+    const scoring::TermScorer *scorer;
+    size_t index;  // position in the query's term list
+  };
+  // Adds the segment's documents that contain terms to search's top k, by
+  // Block-Max WAND with the segment's own cursors. A read error ends the
+  // search of the segment early and sets *error.
+  void search(const std::vector<SearchTerm> &terms,
+              scoring::wand::Search &search, std::string *error) const;
+
  private:
-  friend class SegmentCursor;
+  template <bool kLocal>
+  friend class BasicSegmentCursor;
 
   Segment() = default;
   // The local id of doc, which must be in the segment.

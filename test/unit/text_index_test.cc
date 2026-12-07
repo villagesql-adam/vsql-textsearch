@@ -842,6 +842,58 @@ TEST(TextIndexMergeTest, MergedIndexScoresLikeAnUnspilledOne) {
   }
 }
 
+TEST(TextIndexMergeTest, EqualScoresAcrossSegmentsRankLikeOneList) {
+  // Each segment is searched on its own, sharing one top k. Documents with
+  // equal scores spread over several segments and the memtable must still
+  // rank by id, for every batch size.
+  std::string error;
+  const auto analyzer = analysis::Analyzer::create("english", &error);
+  ASSERT_NE(analyzer, nullptr) << error;
+  FakeTrxOracle oracle;
+  auto ok = [](const Status &s) { EXPECT_TRUE(s.is_ok()) << s.message(); };
+  MemoryStorage plain_storage;
+  MemoryStorage split_storage;
+  IndexOptions plain_options;
+  IndexOptions split_options;
+  split_options.memtable_max_docs = 4;
+  split_options.segments_per_level = 4;
+  std::unique_ptr<TextIndex> plain;
+  std::unique_ptr<TextIndex> split;
+  ok(TextIndex::open(analyzer.get(), plain_options, &plain_storage, &oracle,
+                     &plain));
+  ok(TextIndex::open(analyzer.get(), split_options, &split_storage, &oracle,
+                     &split));
+  // Five distinct texts in turn: every text's documents score the same and
+  // lie in every segment.
+  const std::vector<std::string> texts = {"red fox", "red fox fox", "lazy dog",
+                                          "red dog", "fox dog lazy red"};
+  for (int i = 0; i < 63; i++) {
+    const TrxId t = oracle.begin();
+    const std::string &text = texts[static_cast<size_t>(i) % texts.size()];
+    ok(plain->insert(text, "k" + std::to_string(i), t));
+    ok(split->insert(text, "k" + std::to_string(i), t));
+    oracle.end(t);
+  }
+  EXPECT_GT(split->segment_count(), 2u);
+  EXPECT_EQ(plain->segment_count(), 0u);
+
+  const auto view = oracle.read_view();
+  for (const char *q : {"fox", "red fox", "lazy dog", "red dog fox"}) {
+    const std::vector<Hit> want = all_hits(*plain->scan(q, view.get(), 1000));
+    ASSERT_FALSE(want.empty()) << q;
+    for (size_t batch : {1u, 3u, 10u, 100u}) {
+      const std::vector<Hit> got = all_hits(*split->scan(q, view.get(), batch));
+      ASSERT_EQ(got.size(), want.size()) << q << " " << batch;
+      for (size_t i = 0; i < want.size(); i++) {
+        EXPECT_EQ(got[i].doc, want[i].doc) << q << " " << batch << " " << i;
+        EXPECT_EQ(got[i].pk, want[i].pk) << q << " " << batch << " " << i;
+        EXPECT_EQ(got[i].score, want[i].score)
+            << q << " " << batch << " " << i;
+      }
+    }
+  }
+}
+
 TEST(TextIndexMergeTest, MergeDropsDeadDocuments) {
   std::string error;
   const auto analyzer = analysis::Analyzer::create("english", &error);

@@ -71,6 +71,10 @@ class PostingCursor {
   // Where the current document is stored; see DocLocation.
   virtual DocLocation location() const { return {}; }
 
+  // The global id of doc, one of this cursor's ids. A PostingCursor's ids
+  // are global.
+  DocId global(DocId doc) const { return doc; }
+
   // Highest term frequency and smallest norm over the whole list.
   virtual uint32_t max_tf() const = 0;
   virtual uint8_t min_norm() const = 0;

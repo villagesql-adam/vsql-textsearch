@@ -24,6 +24,7 @@
 #include "index/bytes.h"
 #include "index/doc_record.h"
 #include "scoring/bm25.h"
+#include "scoring/wand.h"
 
 namespace vts::index {
 namespace {
@@ -549,8 +550,9 @@ Status Segment::lookup_prefix(
 
 struct Segment::SkipTable {
   std::vector<Skip> skips;
-  // Global id of each block's last document.
+  // Each block's last document: global and local id.
   std::vector<scoring::DocId> last_docs;
+  std::vector<scoring::DocId> last_locals;
   uint32_t max_tf = 0;
   uint8_t min_norm = 255;
 };
@@ -572,6 +574,7 @@ Status Segment::skip_table(const TermInfo &info,
   auto table = std::make_shared<SkipTable>();
   table->skips.reserve(info.blocks);
   table->last_docs.reserve(info.blocks);
+  table->last_locals.reserve(info.blocks);
   for (uint32_t b = 0; b < info.blocks; b++) {
     const Skip skip = get_skip(data.data() + kSkipSize * b);
     if (skip.count == 0 || skip.count > kBlockSize ||
@@ -583,13 +586,14 @@ Status Segment::skip_table(const TermInfo &info,
     table->min_norm = std::min(table->min_norm, skip.min_norm);
     table->skips.push_back(skip);
     table->last_docs.push_back(ids_[skip.last]);
+    table->last_locals.push_back(skip.last);
   }
 
   std::lock_guard guard(cache_mutex_);
   if (!skip_cache_.contains(info.postings) &&
       reserve_cache_locked(kCacheNodeBytes + sizeof(SkipTable) +
                            info.blocks *
-                               (sizeof(Skip) + sizeof(scoring::DocId)))) {
+                               (sizeof(Skip) + 2 * sizeof(scoring::DocId)))) {
     skip_cache_.emplace(info.postings, table);
   }
   *out = std::move(table);
@@ -597,11 +601,14 @@ Status Segment::skip_table(const TermInfo &info,
 }
 
 // Postings of one term in a segment, read a block at a time. Positions in
-// the postings are local ids; doc() maps them to global ids.
-class SegmentCursor final : public scoring::PostingCursor {
+// the postings are local ids. With kLocal, doc() returns them and global()
+// maps them to global ids; otherwise doc() returns global ids. A concrete
+// class, so the scoring loop's calls are direct.
+template <bool kLocal>
+class BasicSegmentCursor {
  public:
-  SegmentCursor(std::shared_ptr<const Segment> segment, const TermInfo &info,
-                std::string *error)
+  BasicSegmentCursor(std::shared_ptr<const Segment> segment,
+                     const TermInfo &info, std::string *error)
       : segment_(std::move(segment)), error_(error) {
     Status s = segment_->skip_table(info, &table_);
     if (!s.is_ok()) {
@@ -611,14 +618,15 @@ class SegmentCursor final : public scoring::PostingCursor {
     // The table is shared and immutable; the hot paths read its arrays
     // directly.
     skips_ = table_->skips.data();
-    last_docs_ = table_->last_docs.data();
+    last_docs_ =
+        kLocal ? table_->last_locals.data() : table_->last_docs.data();
     blocks_ = table_->skips.size();
     load(0);
   }
 
-  scoring::DocId doc() const override { return doc_; }
+  scoring::DocId doc() const { return doc_; }
 
-  void next() override {
+  void next() {
     if (exhausted_) return;
     if (++pos_ < count_) {
       doc_ = docs_[pos_];
@@ -627,7 +635,7 @@ class SegmentCursor final : public scoring::PostingCursor {
     load(block_ + 1);
   }
 
-  void advance(scoring::DocId target) override {
+  void advance(scoring::DocId target) {
     if (exhausted_ || doc_ >= target) return;
     if (last_docs_[block_] < target) {
       load(first_block_from(block_ + 1, target));
@@ -637,13 +645,17 @@ class SegmentCursor final : public scoring::PostingCursor {
     doc_ = docs_[pos_];
   }
 
-  uint32_t tf() const override { return tfs_[pos_]; }
-  uint8_t norm() const override { return segment_->norms_[locals_[pos_]]; }
-  scoring::DocLocation location() const override {
+  uint32_t tf() const { return tfs_[pos_]; }
+  uint8_t norm() const { return segment_->norms_[locals_[pos_]]; }
+  scoring::DocLocation location() const {
     return {segment_.get(), static_cast<uint32_t>(locals_[pos_])};
   }
+  scoring::DocId global(scoring::DocId doc) const {
+    return kLocal ? segment_->ids_[doc] : doc;
+  }
 
-  bool block_info(scoring::DocId target, BlockInfo *out) const override {
+  bool block_info(scoring::DocId target,
+                  scoring::PostingCursor::BlockInfo *out) const {
     // Callers ask about targets at or after the current block, so the
     // search usually starts, and ends, there.
     const size_t from =
@@ -651,18 +663,19 @@ class SegmentCursor final : public scoring::PostingCursor {
     const size_t b = first_block_from(from, target);
     if (b == blocks_) return false;
     const Skip &skip = skips_[b];
-    *out = BlockInfo{last_docs_[b], skip.max_tf, skip.min_norm};
+    *out = scoring::PostingCursor::BlockInfo{last_docs_[b], skip.max_tf,
+                                            skip.min_norm};
     return true;
   }
 
-  uint32_t max_tf() const override {
+  uint32_t max_tf() const {
     return table_ == nullptr ? 0 : table_->max_tf;
   }
-  uint8_t min_norm() const override {
+  uint8_t min_norm() const {
     return table_ == nullptr ? 255 : table_->min_norm;
   }
 
-  bool positions(std::vector<uint32_t> *out) override {
+  bool positions(std::vector<uint32_t> *out) {
     if (exhausted_) return false;
     if (positions_block_ != block_ && !load_positions()) return false;
     out->insert(out->end(),
@@ -748,7 +761,7 @@ class SegmentCursor final : public scoring::PostingCursor {
     // documents. Deltas after the block's first document are nonzero, so
     // locals increase and stay at or below last.
     const uint64_t last = skip.last;
-    const scoring::DocId *ids = segment_->ids_.data();
+    const scoring::DocId *ids = kLocal ? nullptr : segment_->ids_.data();
     uint64_t local = b == 0 ? 0 : skips_[b - 1].last;
     uint64_t min_delta = b == 0 ? 0 : 1;
     for (size_t i = 0; i < skip.count; i++) {
@@ -763,7 +776,7 @@ class SegmentCursor final : public scoring::PostingCursor {
       min_delta = 1;
       local += delta;
       locals_[i] = static_cast<uint32_t>(local);
-      docs_[i] = ids[local];
+      docs_[i] = kLocal ? local : ids[local];
       tfs_[i] = static_cast<uint32_t>(tf);
     }
     if (local != last || !r.empty()) {
@@ -793,7 +806,8 @@ class SegmentCursor final : public scoring::PostingCursor {
   std::string *error_;
   std::shared_ptr<const Segment::SkipTable> table_;
   std::string data_;  // the block's bytes, reused between blocks
-  // The current block's documents: local ids, global ids, term frequencies.
+  // The current block's documents: local ids, ids as doc() returns them,
+  // term frequencies.
   std::array<uint32_t, kBlockSize> locals_;
   std::array<scoring::DocId, kBlockSize> docs_;
   std::array<uint32_t, kBlockSize> tfs_;
@@ -804,9 +818,51 @@ class SegmentCursor final : public scoring::PostingCursor {
   std::vector<size_t> starts_;
 };
 
+// A segment cursor with global ids, behind the PostingCursor interface.
+class SegmentCursor final : public scoring::PostingCursor {
+ public:
+  SegmentCursor(std::shared_ptr<const Segment> segment, const TermInfo &info,
+                std::string *error)
+      : c_(std::move(segment), info, error) {}
+
+  scoring::DocId doc() const override { return c_.doc(); }
+  void next() override { c_.next(); }
+  void advance(scoring::DocId target) override { c_.advance(target); }
+  uint32_t tf() const override { return c_.tf(); }
+  uint8_t norm() const override { return c_.norm(); }
+  bool block_info(scoring::DocId target, BlockInfo *out) const override {
+    return c_.block_info(target, out);
+  }
+  scoring::DocLocation location() const override { return c_.location(); }
+  uint32_t max_tf() const override { return c_.max_tf(); }
+  uint8_t min_norm() const override { return c_.min_norm(); }
+  bool positions(std::vector<uint32_t> *out) override {
+    return c_.positions(out);
+  }
+
+ private:
+  BasicSegmentCursor<false> c_;
+};
+
 std::unique_ptr<scoring::PostingCursor> Segment::cursor(
     const TermInfo &info, std::string *error) const {
   return std::make_unique<SegmentCursor>(shared_from_this(), info, error);
+}
+
+void Segment::search(const std::vector<SearchTerm> &terms,
+                     scoring::wand::Search &search, std::string *error) const {
+  using Cursor = BasicSegmentCursor<true>;
+  std::vector<std::unique_ptr<Cursor>> cursors;
+  std::vector<scoring::wand::Term<Cursor>> part;
+  cursors.reserve(terms.size());
+  part.reserve(terms.size());
+  for (const SearchTerm &t : terms) {
+    cursors.push_back(
+        std::make_unique<Cursor>(shared_from_this(), t.info, error));
+    part.push_back(
+        scoring::wand::Term<Cursor>{cursors.back().get(), t.scorer, t.index});
+  }
+  scoring::wand::search_part(part, search);
 }
 
 }  // namespace vts::index
