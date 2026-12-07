@@ -196,21 +196,78 @@ TEST(SegmentTest, DictionaryFindsEveryTermAndNoOther) {
   const Fixture f = random_fixture(rng, 3000, 700, 5);
   MemoryStorage storage;
   const auto segment = store(&storage, f);
-  for (const std::string &term : f.vocabulary) {
-    bool found = true;
-    TermInfo info;
-    ok(segment->lookup(term, &found, &info));
-    const auto it = f.postings.find(term);
-    ASSERT_EQ(found, it != f.postings.end()) << term;
-    if (found) EXPECT_EQ(info.doc_freq, it->second.size()) << term;
+  // The second pass answers from the segment's lookup cache.
+  for (int pass = 0; pass < 2; pass++) {
+    for (const std::string &term : f.vocabulary) {
+      bool found = true;
+      TermInfo info;
+      ok(segment->lookup(term, &found, &info));
+      const auto it = f.postings.find(term);
+      ASSERT_EQ(found, it != f.postings.end()) << term;
+      if (found) EXPECT_EQ(info.doc_freq, it->second.size()) << term;
+    }
+    for (const char *absent : {"", "a", "t0", "t1000005", "t099999", "zzz",
+                               "t100000a", "t10000"}) {
+      bool found = true;
+      TermInfo info;
+      ok(segment->lookup(absent, &found, &info));
+      EXPECT_FALSE(found) << absent;
+    }
   }
-  for (const char *absent : {"", "a", "t0", "t1000005", "t099999", "zzz",
-                             "t100000a", "t10000"}) {
-    bool found = true;
-    TermInfo info;
-    ok(segment->lookup(absent, &found, &info));
-    EXPECT_FALSE(found) << absent;
+}
+
+TEST(SegmentTest, CachesStayWithinTheirBudget) {
+  std::mt19937 rng(21);
+  const Fixture f = random_fixture(rng, 3000, 700, 5);
+  MemoryStorage storage;
+  const auto segment = store(&storage, f);
+  const size_t budget = 8 << 10;
+  segment->set_cache_budget(budget);
+  size_t largest = 0;
+  // Terms and misses, each looked up and read through a cursor several
+  // times, which fills and clears the caches many times over.
+  for (int pass = 0; pass < 3; pass++) {
+    for (const std::string &term : f.vocabulary) {
+      bool found = false;
+      TermInfo info;
+      ok(segment->lookup(term, &found, &info));
+      const auto it = f.postings.find(term);
+      ASSERT_EQ(found, it != f.postings.end()) << term;
+      if (found) {
+        std::string error;
+        auto c = segment->cursor(info, &error);
+        for (const auto &[doc, tf] : it->second) {
+          ASSERT_EQ(c->doc(), doc) << term;
+          EXPECT_EQ(c->tf(), tf);
+          c->next();
+        }
+        EXPECT_EQ(c->doc(), scoring::kNoMoreDocs);
+        EXPECT_EQ(error, "");
+      }
+      ok(segment->lookup("absent" + term, &found, &info));
+      EXPECT_FALSE(found);
+      largest = std::max(largest, segment->cache_bytes());
+    }
   }
+  EXPECT_LE(largest, budget);
+  EXPECT_GT(largest, 0u);
+
+  // A budget too small for any entry leaves the caches as they are, and
+  // lookups and cursors still work.
+  segment->set_cache_budget(1);
+  const size_t before = segment->cache_bytes();
+  const auto &[term, expected] = *f.postings.begin();
+  bool found = false;
+  TermInfo info;
+  ok(segment->lookup("absent", &found, &info));
+  EXPECT_FALSE(found);
+  ok(segment->lookup("t" + term, &found, &info));
+  ok(segment->lookup(term, &found, &info));
+  ASSERT_TRUE(found);
+  std::string error;
+  auto c = segment->cursor(info, &error);
+  EXPECT_EQ(c->doc(), expected.front().first);
+  EXPECT_EQ(segment->cache_bytes(), before);
 }
 
 TEST(SegmentTest, CursorsReturnThePostings) {
@@ -271,6 +328,39 @@ TEST(SegmentTest, AdvanceAndBlockInfoAgreeWithThePostings) {
         EXPECT_GE(block.max_tf, it->second);
         EXPECT_LE(block.min_norm, c->norm());
       }
+    }
+    EXPECT_EQ(error, "");
+  }
+}
+
+// block_info answers for any target, also one before the cursor's block.
+TEST(SegmentTest, BlockInfoBehindTheCursor) {
+  std::mt19937 rng(12);
+  const Fixture f = random_fixture(rng, 3000, 6, 10);
+  MemoryStorage storage;
+  const auto segment = store(&storage, f);
+  for (const auto &[term, expected] : f.postings) {
+    std::string error;
+    auto c = cursor_for(*segment, term, &error);
+    for (size_t i = 0; i < expected.size(); i += 1 + rng() % 300) {
+      c->advance(expected[i].first);
+      ASSERT_EQ(c->doc(), expected[i].first);
+      const DocId target = rng() % (expected[i].first + 1);
+      const auto it = std::lower_bound(
+          expected.begin(), expected.end(), target,
+          [](const auto &p, DocId t) { return p.first < t; });
+      scoring::PostingCursor::BlockInfo block;
+      ASSERT_TRUE(c->block_info(target, &block));
+      EXPECT_GE(block.last_doc, it->first);
+      EXPECT_GE(block.max_tf, it->second);
+      // A cursor at the start of the list gives the same block.
+      auto fresh = cursor_for(*segment, term, &error);
+      scoring::PostingCursor::BlockInfo expected_block;
+      ASSERT_TRUE(fresh->block_info(target, &expected_block));
+      EXPECT_EQ(block.last_doc, expected_block.last_doc);
+      EXPECT_EQ(block.max_tf, expected_block.max_tf);
+      EXPECT_EQ(block.min_norm, expected_block.min_norm);
+      EXPECT_EQ(c->doc(), expected[i].first);
     }
     EXPECT_EQ(error, "");
   }
@@ -433,6 +523,22 @@ TEST(SegmentTest, OpenRejectsCorruptSegments) {
   std::string bad_flags = good;
   bad_flags[88] = 0x40; // first document's flags
   EXPECT_FALSE(try_open(bad_flags, 0, 99, 100).is_ok());
+  // Key offsets: the first does not follow the table, a pair is out of
+  // order, the last passes the dictionary.
+  const uint64_t keys_at = 88 + 100 * (17 + 4 + 8);
+  auto set_key_offset = [&](size_t i, uint64_t v) {
+    std::string bytes = good;
+    for (int b = 0; b < 8; b++) bytes[keys_at + 8 * i + b] = char(v >> (8 * b));
+    return bytes;
+  };
+  auto key_offset = [&](size_t i) {
+    uint64_t v = 0;
+    for (int b = 7; b >= 0; b--) v = v << 8 | uint8_t(good[keys_at + 8 * i + b]);
+    return v;
+  };
+  EXPECT_FALSE(try_open(set_key_offset(0, key_offset(0) + 1), 0, 99, 100).is_ok());
+  EXPECT_FALSE(try_open(set_key_offset(5, key_offset(4) - 1), 0, 99, 100).is_ok());
+  EXPECT_FALSE(try_open(set_key_offset(100, good.size()), 0, 99, 100).is_ok());
   // Document ids out of order.
   std::vector<SegmentDoc> swapped = f.docs;
   std::swap(swapped[3].id, swapped[4].id);

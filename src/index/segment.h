@@ -48,8 +48,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -106,6 +110,8 @@ class Segment : public std::enable_shared_from_this<Segment> {
   DocId last() const { return ids_.back(); }
   uint64_t docs() const { return ids_.size(); }
   bool contains(DocId doc) const;
+  // doc's state, or nullptr if doc is not in the segment.
+  const DocMeta *find_meta(DocId doc) const;
 
   // doc must be in the segment.
   const DocMeta &meta(DocId doc) const { return metas_[local(doc)]; }
@@ -127,6 +133,13 @@ class Segment : public std::enable_shared_from_this<Segment> {
 
   // Documents not dead, and their total length.
   uint64_t live_docs() const { return live_docs_; }
+
+  // The default size of a segment's term and skip table caches.
+  static constexpr size_t kDefaultCacheBudget = 4 << 20;
+  // The caches' current size in bytes, and their limit. Set the limit
+  // before the segment is shared between threads.
+  size_t cache_bytes() const;
+  void set_cache_budget(size_t bytes) { cache_budget_ = bytes; }
   uint64_t live_length() const { return live_length_; }
 
   Status lookup(std::string_view term, bool *found, TermInfo *info) const;
@@ -150,7 +163,16 @@ class Segment : public std::enable_shared_from_this<Segment> {
   size_t local(DocId doc) const;
   // The local id of the first document >= doc (docs() if none).
   size_t lower_local(DocId doc) const;
-  Status read_string(uint64_t offsets, size_t local, std::string *out) const;
+  Status read_key(size_t local, std::string *pk) const;
+  Status lookup_uncached(std::string_view term, bool *found,
+                         TermInfo *info) const;
+
+  // A term's skip table, decoded and checked, with what a cursor needs
+  // before it reads a block. Defined in segment.cc.
+  struct SkipTable;
+  // The skip table of the postings at info.postings, read once.
+  Status skip_table(const TermInfo &info,
+                    std::shared_ptr<const SkipTable> *out) const;
 
   Storage *storage_ = nullptr;
   BlobId blob_ = 0;
@@ -162,10 +184,31 @@ class Segment : public std::enable_shared_from_this<Segment> {
   std::vector<DocId> ids_;      // immutable after open
   std::vector<DocMeta> metas_;
   std::vector<uint8_t> norms_;  // immutable after open
+  // Where each document's key starts in the blob, and where the last ends
+  // (docs() + 1 entries). Immutable after open.
+  std::vector<uint64_t> key_offsets_;
   uint64_t live_docs_ = 0;
   uint64_t live_length_ = 0;
   // (term, dictionary offset) of every kSparseEvery-th entry.
   std::vector<std::pair<std::string, uint64_t>> sparse_;
+
+  // Adds bytes to the caches' size, first clearing both caches if they
+  // would grow past cache_budget_. False if bytes alone exceed the budget,
+  // and the entry is not cached. Requires cache_mutex_.
+  bool reserve_cache_locked(size_t bytes) const;
+
+  // Segments never change, so what scans read from the dictionary and the
+  // skip tables is kept, up to cache_budget_ bytes for both caches together
+  // (an estimate that includes the hash table nodes).
+  size_t cache_budget_ = kDefaultCacheBudget;
+  // Lookups share it; adding an entry, and clearing, take it exclusively.
+  mutable std::shared_mutex cache_mutex_;
+  mutable size_t cache_bytes_ = 0;
+  // nullopt: the term is not in the segment.
+  mutable std::unordered_map<std::string, std::optional<TermInfo>>
+      term_cache_;
+  mutable std::unordered_map<uint64_t, std::shared_ptr<const SkipTable>>
+      skip_cache_;
 };
 
 }  // namespace vts::index
