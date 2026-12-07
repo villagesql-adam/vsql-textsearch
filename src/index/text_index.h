@@ -180,6 +180,8 @@ class Scan {
       : index_(index), oracle_(oracle), read_view_(read_view), batch_(batch) {}
 
   bool visible(const DocMeta &meta) const;
+  // Whether trx's changes are visible to read_view_ (not nullptr).
+  bool trx_visible(TrxId trx) const;
   Status refill();
   // Whether doc matches node, from the batch's leaf cursors.
   bool matches(const FilterNode &node, DocId doc, const LeafProbe &probe) const;
@@ -187,6 +189,11 @@ class Scan {
   const TextIndex *index_;
   const TrxOracle *oracle_;
   ReadView read_view_;  // nullptr: locking read
+  // The last transaction asked about under read_view_, and the answer. The
+  // answer cannot change while the read view lives, and documents often
+  // share a transaction (a bulk load is one).
+  mutable TrxId last_trx_ = 0;
+  mutable bool last_trx_visible_ = false;
   size_t batch_;
   std::optional<FilterNode> filter_;
   std::vector<FilterLeaf> filter_leaves_;

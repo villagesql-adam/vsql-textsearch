@@ -42,10 +42,16 @@ bool Scan::visible(const DocMeta &meta) const {
     // committed; the server locks the row and validate() rechecks.
     return meta.del_trx == 0 || oracle_->is_active(meta.del_trx);
   }
-  if (meta.del_trx != 0 && oracle_->is_visible(read_view_, meta.del_trx)) {
-    return false;
+  if (meta.del_trx != 0 && trx_visible(meta.del_trx)) return false;
+  return trx_visible(meta.ins_trx);
+}
+
+bool Scan::trx_visible(TrxId trx) const {
+  if (trx != last_trx_) {
+    last_trx_ = trx;
+    last_trx_visible_ = oracle_->is_visible(read_view_, trx);
   }
-  return oracle_->is_visible(read_view_, meta.ins_trx);
+  return last_trx_visible_;
 }
 
 Status Scan::refill() {
