@@ -205,5 +205,19 @@ TEST(TopKTest, BlockBoundsSkipWholeBlocks) {
       << "scored " << wand.docs_scored << " of 10000";
 }
 
+// The pivot moves through a block in many steps, so most block bounds reuse
+// the cursor's last block instead of looking it up again.
+TEST(TopKTest, BlockBoundsReuseTheCursorsBlock) {
+  std::mt19937 rng(7);
+  const Collection c = random_collection(rng, 200000, {0.01, 0.2, 0.9}, 128);
+  for (size_t k : {10, 100, 1000}) {
+    TopKStats wand;
+    ASSERT_EQ(run_wand(c, k, {}, &wand), run_exhaustive(c, k)) << "k " << k;
+    EXPECT_LT(wand.block_lookups * 4, wand.block_bounds)
+        << "k " << k << ": " << wand.block_lookups << " lookups for "
+        << wand.block_bounds << " bounds";
+  }
+}
+
 }  // namespace
 }  // namespace vts::scoring

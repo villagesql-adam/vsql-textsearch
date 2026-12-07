@@ -702,6 +702,50 @@ TEST_P(TextIndexTest, OracleCanBePassedPerCall) {
   EXPECT_EQ(hits[0].pk, "b");
 }
 
+// Counts the oracle's visibility questions.
+class CountingOracle final : public TrxOracle {
+ public:
+  explicit CountingOracle(const TrxOracle &inner) : inner_(inner) {}
+  bool is_visible(ReadView read_view, TrxId trx) const override {
+    visible_calls++;
+    return inner_.is_visible(read_view, trx);
+  }
+  bool is_active(TrxId trx) const override { return inner_.is_active(trx); }
+  mutable size_t visible_calls = 0;
+
+ private:
+  const TrxOracle &inner_;
+};
+
+// Documents of one transaction ask the oracle about it once per run of
+// documents, and versions of other transactions are still told apart.
+TEST_P(TextIndexTest, ScanAsksAboutEachTransactionOnce) {
+  const TrxId bulk = oracle_.begin();
+  for (int i = 0; i < 50; i++) {
+    ok(index_->insert("red fox", "bulk" + std::to_string(i), bulk));
+  }
+  oracle_.end(bulk);
+  const auto view = oracle_.read_view();
+  const TrxId later = commit_insert("later", "red fox");
+  const TrxId del = oracle_.begin();
+  ok(index_->mark_delete("bulk0", del, true));
+  oracle_.end(del);
+
+  CountingOracle counting(oracle_);
+  std::unique_ptr<Scan> scan = index_->scan("fox", view.get(), counting, 100);
+  const std::vector<Hit> hits = all_hits(*scan);
+  EXPECT_EQ(hits.size(), 50u);  // not "later"; "bulk0" still visible
+  for (const Hit &h : hits) EXPECT_NE(h.ins_trx, later);
+  EXPECT_LT(counting.visible_calls, 10u) << counting.visible_calls;
+
+  // A view taken after both: "bulk0" is gone and "later" is there.
+  const auto now = oracle_.read_view();
+  const Pks now_pks = pks("fox", now.get());
+  EXPECT_EQ(now_pks.size(), 50u);
+  EXPECT_EQ(std::count(now_pks.begin(), now_pks.end(), "bulk0"), 0);
+  EXPECT_EQ(std::count(now_pks.begin(), now_pks.end(), "later"), 1);
+}
+
 // Readers scan while a writer commits inserts. Every document contains the
 // query term, so a reader must find exactly the writer's transactions that
 // had ended when its read view was taken.

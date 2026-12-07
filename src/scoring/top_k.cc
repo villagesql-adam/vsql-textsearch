@@ -106,6 +106,33 @@ struct Cursor {
   DocId doc;     // postings->doc(), refreshed after each move
 };
 
+// A cursor's last block_info answer: the block holding the first document
+// >= from, which ends at last and gives at most score. Any target in [from,
+// last] has the same answer. Kept apart from Cursor, which is copied each
+// time the order changes.
+struct CachedBlock {
+  DocId from = kNoMoreDocs;
+  DocId last = 0;
+  double score = 0.0;
+};
+
+// Adds the bound of c's block for target to *bound and lowers *next_doc to
+// the document after that block. Adds nothing if c has no document >= target.
+void add_block_bound(const Cursor &c, CachedBlock &cached, DocId target,
+                     double *bound, DocId *next_doc, TopKStats &s) {
+  if (target < cached.from || target > cached.last) {
+    s.block_lookups++;
+    PostingCursor::BlockInfo block;
+    if (!c.postings->block_info(target, &block)) return;
+    cached.from = target;
+    cached.last = block.last_doc;
+    cached.score = c.scorer->score(block.max_tf, block.min_norm);
+  }
+  s.block_bounds++;
+  *bound += cached.score;
+  *next_doc = std::min(*next_doc, cached.last + 1);
+}
+
 bool cursor_before(const Cursor &a, const Cursor &b) {
   return a.doc < b.doc || (a.doc == b.doc && a.index < b.index);
 }
@@ -151,6 +178,7 @@ std::vector<ScoredDoc> top_k_block_max_wand(
   }
   std::sort(cursors.begin(), cursors.end(), cursor_before);
 
+  std::vector<CachedBlock> blocks(terms.size());
   TopK top(k);
   ScoreSum sum(terms.size());
   // cursors is in document order, holds no exhausted cursor, and is put
@@ -182,10 +210,8 @@ std::vector<ScoredDoc> top_k_block_max_wand(
     DocId next_doc =
         pivot + 1 < cursors.size() ? cursors[pivot + 1].doc : kNoMoreDocs;
     for (size_t i = 0; i <= pivot; i++) {
-      PostingCursor::BlockInfo block;
-      if (!cursors[i].postings->block_info(pivot_doc, &block)) continue;
-      block_bound += cursors[i].scorer->score(block.max_tf, block.min_norm);
-      next_doc = std::min(next_doc, block.last_doc + 1);
+      add_block_bound(cursors[i], blocks[cursors[i].index], pivot_doc,
+                      &block_bound, &next_doc, s);
     }
 
     if (may_beat(block_bound, threshold)) {
@@ -198,8 +224,12 @@ std::vector<ScoredDoc> top_k_block_max_wand(
         }
         s.docs_scored++;
         const ScoredDoc d{pivot_doc, sum.take()};
-        if (top.would_enter(d) && (!accept || accept(pivot_doc))) {
-          top.offer(d);
+        if (top.would_enter(d)) {
+          if (accept) s.filter_calls++;
+          if (!accept || accept(pivot_doc)) {
+            s.docs_offered++;
+            top.offer(d);
+          }
         }
         for (size_t i = 0; i <= pivot; i++) cursors[i].postings->next();
         restore_order(cursors, 0, pivot);

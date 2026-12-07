@@ -52,6 +52,11 @@ using DocFilter = std::function<bool(DocId)>;
 struct TopKStats {
   uint64_t docs_scored = 0;    // documents fully scored
   uint64_t blocks_skipped = 0;  // times a block-max bound skipped ahead
+  uint64_t block_bounds = 0;    // block bounds used, one per cursor and pivot
+  uint64_t block_lookups = 0;   // of those, the ones that looked up the block
+  uint64_t filter_calls = 0;    // documents whose score would enter, so the
+                                // filter was asked about them
+  uint64_t docs_offered = 0;    // documents put into the top k
 };
 
 // Exact top-k by Block-Max WAND (Ding and Suel, 2011): documents and whole
