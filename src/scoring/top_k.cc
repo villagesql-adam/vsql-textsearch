@@ -34,9 +34,14 @@ bool may_beat(double bound, double threshold) {
   return bound + kRelativeSlack * std::max(1.0, std::fabs(bound)) > threshold;
 }
 
-bool ranks_before(const ScoredDoc &a, const ScoredDoc &b) {
-  return a.score > b.score || (a.score == b.score && a.doc < b.doc);
-}
+// A function object rather than a function, so the heap and sort routines
+// inline it.
+struct RanksBefore {
+  bool operator()(const ScoredDoc &a, const ScoredDoc &b) const {
+    return a.score > b.score || (a.score == b.score && a.doc < b.doc);
+  }
+};
+constexpr RanksBefore ranks_before;
 
 // The k best documents seen so far; the worst of them is at the front.
 class TopK {
@@ -223,10 +228,11 @@ std::vector<ScoredDoc> top_k_block_max_wand(
           sum.add(cursors[i].index, cursors[i].scorer->score(p.tf(), p.norm()));
         }
         s.docs_scored++;
-        const ScoredDoc d{pivot_doc, sum.take()};
+        const ScoredDoc d{pivot_doc, sum.take(),
+                          cursors[0].postings->location()};
         if (top.would_enter(d)) {
           if (accept) s.filter_calls++;
-          if (!accept || accept(pivot_doc)) {
+          if (!accept || accept(pivot_doc, d.location)) {
             s.docs_offered++;
             top.offer(d);
           }
@@ -274,7 +280,14 @@ std::vector<ScoredDoc> top_k_exhaustive(const std::vector<ScoringTerm> &terms,
     DocId doc = kNoMoreDocs;
     for (const ScoringTerm &t : terms) doc = std::min(doc, t.cursor->doc());
     if (doc == kNoMoreDocs) break;
-    const bool accepted = !accept || accept(doc);
+    DocLocation location;
+    for (const ScoringTerm &t : terms) {
+      if (t.cursor->doc() == doc) {
+        location = t.cursor->location();
+        break;
+      }
+    }
+    const bool accepted = !accept || accept(doc, location);
     for (size_t i = 0; i < terms.size(); i++) {
       PostingCursor &p = *terms[i].cursor;
       if (p.doc() != doc) continue;
@@ -283,7 +296,7 @@ std::vector<ScoredDoc> top_k_exhaustive(const std::vector<ScoringTerm> &terms,
     }
     if (accepted) {
       s.docs_scored++;
-      top.offer(ScoredDoc{doc, sum.take()});
+      top.offer(ScoredDoc{doc, sum.take(), location});
     }
   }
   return top.take();

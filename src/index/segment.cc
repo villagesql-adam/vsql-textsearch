@@ -639,6 +639,9 @@ class SegmentCursor final : public scoring::PostingCursor {
 
   uint32_t tf() const override { return tfs_[pos_]; }
   uint8_t norm() const override { return segment_->norms_[locals_[pos_]]; }
+  scoring::DocLocation location() const override {
+    return {segment_.get(), static_cast<uint32_t>(locals_[pos_])};
+  }
 
   bool block_info(scoring::DocId target, BlockInfo *out) const override {
     // Callers ask about targets at or after the current block, so the

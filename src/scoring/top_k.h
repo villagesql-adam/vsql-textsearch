@@ -34,7 +34,11 @@ namespace vts::scoring {
 struct ScoredDoc {
   DocId doc;
   double score;
-  bool operator==(const ScoredDoc &) const = default;
+  // Where doc was stored when it was scored; not part of its identity.
+  DocLocation location{};
+  bool operator==(const ScoredDoc &o) const {
+    return doc == o.doc && score == o.score;
+  }
 };
 
 // One query term: its postings and its scorer. The cursor is consumed.
@@ -46,8 +50,8 @@ struct ScoringTerm {
 // Decides whether a document may be returned (live, visible to the reader).
 // Block-Max WAND asks only about a scored document that would enter the
 // current top k; top_k_exhaustive asks about every document before scoring
-// it.
-using DocFilter = std::function<bool(DocId)>;
+// it. location is where a cursor positioned on the document found it.
+using DocFilter = std::function<bool(DocId, DocLocation location)>;
 
 struct TopKStats {
   uint64_t docs_scored = 0;    // documents fully scored

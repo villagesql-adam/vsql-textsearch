@@ -37,6 +37,9 @@ class ConcatCursor final : public PostingCursor {
   uint32_t tf() const override { return parts_[current_]->tf(); }
   uint8_t norm() const override { return parts_[current_]->norm(); }
   bool block_info(DocId target, BlockInfo *out) const override;
+  DocLocation location() const override {
+    return parts_[current_]->location();
+  }
   uint32_t max_tf() const override { return max_tf_; }
   uint8_t min_norm() const override { return min_norm_; }
 

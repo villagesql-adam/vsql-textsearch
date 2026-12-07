@@ -31,6 +31,15 @@ inline constexpr DocId kNoMoreDocs = std::numeric_limits<DocId>::max();
 // Iterates one term's postings in ascending document order. This is the only
 // view of postings the scoring layer has; the index layer implements it over
 // its own storage.
+// Where a cursor's current document is stored, for the layer that made the
+// cursor: an owner it can recognise and the document's position there. A
+// null owner means the cursor cannot tell, and the document must be looked
+// up by id.
+struct DocLocation {
+  const void *owner = nullptr;
+  uint32_t local = 0;
+};
+
 class PostingCursor {
  public:
   // Summary of one block of postings, for Block-Max WAND.
@@ -58,6 +67,9 @@ class PostingCursor {
   // The block holding the first document >= target, without moving the
   // cursor. Returns false if there is no such document.
   virtual bool block_info(DocId target, BlockInfo *out) const = 0;
+
+  // Where the current document is stored; see DocLocation.
+  virtual DocLocation location() const { return {}; }
 
   // Highest term frequency and smallest norm over the whole list.
   virtual uint32_t max_tf() const = 0;

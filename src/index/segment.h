@@ -118,6 +118,11 @@ class Segment : public std::enable_shared_from_this<Segment> {
   // Every document's state, by local id.
   std::vector<DocMeta> metas() const { return metas_; }
   DocId id_at(size_t local) const { return ids_[local]; }
+  // The state and key of the document at local id local.
+  const DocMeta &meta_at(size_t local) const { return metas_[local]; }
+  Status read_pk_at(size_t local, std::string *pk) const {
+    return read_key(local, pk);
+  }
   Status set_del_trx(DocId doc, TrxId trx);
   Status kill(DocId doc);
 

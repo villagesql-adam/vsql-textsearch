@@ -17,6 +17,7 @@
 #include "index/text_index.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cstdint>
 #include <iterator>
 #include <limits>
@@ -42,16 +43,10 @@ bool Scan::visible(const DocMeta &meta) const {
     // committed; the server locks the row and validate() rechecks.
     return meta.del_trx == 0 || oracle_->is_active(meta.del_trx);
   }
-  if (meta.del_trx != 0 && trx_visible(meta.del_trx)) return false;
-  return trx_visible(meta.ins_trx);
-}
-
-bool Scan::trx_visible(TrxId trx) const {
-  if (trx != last_trx_) {
-    last_trx_ = trx;
-    last_trx_visible_ = oracle_->is_visible(read_view_, trx);
+  if (meta.del_trx != 0 && oracle_->is_visible(read_view_, meta.del_trx)) {
+    return false;
   }
-  return last_trx_visible_;
+  return oracle_->is_visible(read_view_, meta.ins_trx);
 }
 
 Status Scan::refill() {
@@ -109,9 +104,10 @@ Status Scan::refill() {
   // score would enter the batch.
   {
     std::shared_lock lock(index_->mutex_);
-    const scoring::DocFilter accept = [&](DocId doc) {
+    const scoring::DocFilter accept = [&](DocId doc,
+                                          scoring::DocLocation location) {
       if (returned_.contains(doc)) return false;
-      const DocMeta *meta = index_->meta(doc);
+      const DocMeta *meta = index_->meta(doc, location);
       if (meta == nullptr || !visible(*meta)) return false;
       if (!filter_) return true;
       index_->filter_candidates_.fetch_add(1, std::memory_order_relaxed);
@@ -187,7 +183,8 @@ Status Scan::next(Hit *hit, bool *eof) {
     out.doc = h.doc;
     out.score = h.score;
     bool found;
-    Status s = index_->describe(h.doc, &found, &out.pk, &out.ins_trx);
+    Status s =
+        index_->describe(h.doc, h.location, &found, &out.pk, &out.ins_trx);
     if (!s.is_ok()) return s;
     // A hit that died and was merged away since this batch was computed is
     // gone for every reader.
@@ -300,6 +297,32 @@ void TextIndex::add_to_memtable(RecordRef ref, DocRecord record) {
     live_length_ += d.meta.length;
   }
   mem_docs_.push_back(std::move(d));
+}
+
+const Segment *TextIndex::located(DocId doc,
+                                  scoring::DocLocation location) const {
+  if (location.owner == nullptr || doc >= mem_base_) return nullptr;
+  auto it = std::upper_bound(
+      segments_.begin(), segments_.end(), doc,
+      [](DocId d, const std::shared_ptr<Segment> &s) {
+        return d < s->first();
+      });
+  if (it == segments_.begin()) return nullptr;
+  const Segment *segment = std::prev(it)->get();
+  // A segment the scan's cursor read may have been replaced by a merge
+  // since; then doc must be looked up in its new segment. The scan keeps
+  // the old segment alive, so its address is not reused meanwhile.
+  if (segment != location.owner) return nullptr;
+  assert(location.local < segment->docs() &&
+         segment->id_at(location.local) == doc);
+  return segment;
+}
+
+const DocMeta *TextIndex::meta(DocId doc,
+                               scoring::DocLocation location) const {
+  const Segment *segment = located(doc, location);
+  if (segment == nullptr) return meta(doc);
+  return &segment->meta_at(location.local);
 }
 
 Segment *TextIndex::segment_of(DocId doc) const {
@@ -943,9 +966,15 @@ std::unique_ptr<Scan> TextIndex::scan(std::string_view query_text,
   return scan;
 }
 
-Status TextIndex::describe(DocId doc, bool *found, std::string *pk,
+Status TextIndex::describe(DocId doc, scoring::DocLocation location,
+                           bool *found, std::string *pk,
                            TrxId *ins_trx) const {
   std::shared_lock lock(mutex_);
+  if (const Segment *segment = located(doc, location)) {
+    *found = true;
+    *ins_trx = segment->meta_at(location.local).ins_trx;
+    return segment->read_pk_at(location.local, pk);
+  }
   const DocMeta *m = meta(doc);
   *found = m != nullptr;
   if (m == nullptr) return Status::ok();
