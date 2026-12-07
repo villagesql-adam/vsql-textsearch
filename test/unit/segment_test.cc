@@ -297,6 +297,26 @@ TEST(SegmentTest, CursorsReturnThePostings) {
   }
 }
 
+// A cursor's location names its segment and the local id of its document.
+TEST(SegmentTest, CursorLocationIsTheDocumentsLocalId) {
+  std::mt19937 rng(5);
+  const Fixture f = random_fixture(rng, 3000, 6, 10);
+  MemoryStorage storage;
+  const auto segment = store(&storage, f);
+  for (const auto &[term, expected] : f.postings) {
+    std::string error;
+    auto c = cursor_for(*segment, term, &error);
+    for (; c->doc() != scoring::kNoMoreDocs; c->next()) {
+      const scoring::DocLocation location = c->location();
+      ASSERT_EQ(location.owner, segment.get());
+      ASSERT_EQ(segment->id_at(location.local), c->doc());
+      EXPECT_EQ(&segment->meta_at(location.local),
+                segment->find_meta(c->doc()));
+    }
+    EXPECT_EQ(error, "");
+  }
+}
+
 TEST(SegmentTest, AdvanceAndBlockInfoAgreeWithThePostings) {
   std::mt19937 rng(11);
   const Fixture f = random_fixture(rng, 3000, 6, 10);

@@ -180,8 +180,6 @@ class Scan {
       : index_(index), oracle_(oracle), read_view_(read_view), batch_(batch) {}
 
   bool visible(const DocMeta &meta) const;
-  // Whether trx's changes are visible to read_view_ (not nullptr).
-  bool trx_visible(TrxId trx) const;
   Status refill();
   // Whether doc matches node, from the batch's leaf cursors.
   bool matches(const FilterNode &node, DocId doc, const LeafProbe &probe) const;
@@ -189,11 +187,6 @@ class Scan {
   const TextIndex *index_;
   const TrxOracle *oracle_;
   ReadView read_view_;  // nullptr: locking read
-  // The last transaction asked about under read_view_, and the answer. The
-  // answer cannot change while the read view lives, and documents often
-  // share a transaction (a bulk load is one).
-  mutable TrxId last_trx_ = 0;
-  mutable bool last_trx_visible_ = false;
   size_t batch_;
   std::optional<FilterNode> filter_;
   std::vector<FilterLeaf> filter_leaves_;
@@ -334,6 +327,11 @@ class TextIndex {
   void add_to_memtable(RecordRef ref, DocRecord record);
   // nullptr if no version has that id.
   const DocMeta *meta(DocId doc) const;
+  // The same, using location (from a cursor over doc) when it names the
+  // segment that holds doc now, which saves searching the segment.
+  const DocMeta *meta(DocId doc, scoring::DocLocation location) const;
+  // The segment holding doc now, if location names it; otherwise nullptr.
+  const Segment *located(DocId doc, scoring::DocLocation location) const;
   Segment *segment_of(DocId doc) const;
   // The newest live version of pk that satisfies pred, or kNoMoreDocs.
   template <typename Pred>
@@ -355,8 +353,8 @@ class TextIndex {
   uint64_t doc_freq_locked(std::string_view term) const;
   // The key, text and inserting transaction of doc. *found is false
   // if doc is gone (dead and merged away).
-  Status describe(DocId doc, bool *found, std::string *pk,
-                  TrxId *ins_trx) const;
+  Status describe(DocId doc, scoring::DocLocation location, bool *found,
+                  std::string *pk, TrxId *ins_trx) const;
 
   const analysis::Analyzer *analyzer_;
   const IndexOptions options_;

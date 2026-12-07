@@ -126,7 +126,7 @@ TEST(TopKTest, BlockMaxWandMatchesExhaustiveOnRandomCollections) {
 
 TEST(TopKTest, FilterIsAppliedBeforeRanking) {
   std::mt19937 rng(99);
-  const DocFilter accept = [](DocId d) { return d % 3 != 0; };
+  const DocFilter accept = [](DocId d, DocLocation) { return d % 3 != 0; };
   for (int round = 0; round < 100; round++) {
     const Collection c =
         random_collection(rng, 500 + rng() % 1500, {0.02, 0.3, 0.8}, 16);
