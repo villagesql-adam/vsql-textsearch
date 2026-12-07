@@ -26,7 +26,7 @@
 #include <set>
 #include <utility>
 
-#include "scoring/concat_cursor.h"
+#include "scoring/wand.h"
 
 namespace vts::index {
 namespace {
@@ -51,19 +51,26 @@ bool Scan::visible(const DocMeta &meta) const {
 
 Status Scan::refill() {
   std::string error;
-  std::vector<std::unique_ptr<scoring::PostingCursor>> cursors;
-  std::vector<scoring::ScoringTerm> terms;
+  // The parts in ascending document order: each segment, oldest first, with
+  // the query terms it holds, then the memtable.
+  std::vector<std::pair<const Segment *, Segment::SearchTerm>> segment_terms;
   for (size_t i = 0; i < sources_.size(); i++) {
-    std::vector<std::unique_ptr<scoring::PostingCursor>> parts;
     for (const auto &[segment, info] : sources_[i].segments) {
-      parts.push_back(segment->cursor(info, &error));
+      segment_terms.emplace_back(segment.get(),
+                                 Segment::SearchTerm{info, &scorers_[i], i});
     }
-    if (sources_[i].memtable != nullptr) {
-      parts.push_back(sources_[i].memtable->cursor());
-    }
-    cursors.push_back(
-        std::make_unique<scoring::ConcatCursor>(std::move(parts)));
-    terms.push_back(scoring::ScoringTerm{cursors.back().get(), &scorers_[i]});
+  }
+  std::stable_sort(segment_terms.begin(), segment_terms.end(),
+                   [](const auto &a, const auto &b) {
+                     return a.first->first() < b.first->first();
+                   });
+  std::vector<std::unique_ptr<scoring::PostingCursor>> memtable_cursors;
+  std::vector<scoring::wand::Term<scoring::PostingCursor>> memtable_terms;
+  for (size_t i = 0; i < sources_.size(); i++) {
+    if (sources_[i].memtable == nullptr) continue;
+    memtable_cursors.push_back(sources_[i].memtable->cursor());
+    memtable_terms.push_back(scoring::wand::Term<scoring::PostingCursor>{
+        memtable_cursors.back().get(), &scorers_[i], i});
   }
 
   // One cursor per term a filter leaf stands for. Candidates come in
@@ -116,7 +123,20 @@ Status Scan::refill() {
                                                      std::memory_order_relaxed);
       return false;
     };
-    hits_ = scoring::top_k_block_max_wand(terms, batch_, accept);
+    scoring::TopKStats stats;
+    scoring::wand::Search search(batch_, sources_.size(), accept, stats);
+    std::vector<Segment::SearchTerm> part;
+    for (size_t i = 0; i < segment_terms.size();) {
+      const Segment *segment = segment_terms[i].first;
+      part.clear();
+      for (; i < segment_terms.size() && segment_terms[i].first == segment;
+           i++) {
+        part.push_back(segment_terms[i].second);
+      }
+      segment->search(part, search, &error);
+    }
+    scoring::wand::search_part(memtable_terms, search);
+    hits_ = search.top.take();
   }
   if (!error.empty()) return Status::error(error);
   pos_ = 0;
