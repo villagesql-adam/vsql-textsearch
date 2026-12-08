@@ -276,6 +276,20 @@ void bm25_indexes_impl(StringResult out) {
   }
 }
 
+void bm25_spill_all_impl(StringResult out) {
+  try {
+    std::string json;
+    std::string error;
+    if (!vts::vef::spill_all_indexes(&json, &error)) {
+      out.error(error);
+      return;
+    }
+    out.set(json);
+  } catch (...) {
+    out.error("bm25_spill_all: internal error");
+  }
+}
+
 template <bool (*Op)(std::string_view, std::string *, std::string *)>
 void index_op_impl(StringArg id, StringResult out) {
   if (id.is_null()) {
@@ -426,6 +440,11 @@ VEF_GENERATE_ENTRY_POINTS(
               "bm25_spill")
               .returns(::vsql::STRING)
               .param(::vsql::STRING)
+              .max_result_length(kMaxStatusBytes)
+              .build())
+    .func(::vsql::make_func<&bm25_spill_all_impl>("bm25_spill_all")
+              .returns(::vsql::STRING)
+              .no_params()
               .max_result_length(kMaxStatusBytes)
               .build())
     .func(::vsql::make_func<&index_op_impl<&vts::vef::merge_index>>(

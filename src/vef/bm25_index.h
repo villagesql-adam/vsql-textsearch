@@ -220,6 +220,9 @@ bool index_status(std::string_view id, std::string *json, std::string *error);
 bool spill_index(std::string_view id, std::string *json, std::string *error);
 // Merges until the policy asks for no more merges, then returns the status.
 bool merge_index(std::string_view id, std::string *json, std::string *error);
+// Spills every loaded index, one at a time, then returns their statuses as
+// a JSON array. An index dropped meanwhile is left out.
+bool spill_all_indexes(std::string *json, std::string *error);
 
 }  // namespace vts::vef
 

@@ -816,4 +816,34 @@ bool merge_index(std::string_view id, std::string *json, std::string *error) {
       id, [](vix::TextIndex &t) { return t.merge(); }, json, error);
 }
 
+bool spill_all_indexes(std::string *json, std::string *error) {
+  std::vector<std::string> ids;
+  {
+    std::lock_guard lock(g_registry_mutex);
+    for (const auto &[id, bi] : g_registry) {
+      if (bi->text != nullptr) ids.push_back(id);
+    }
+  }
+  // Each index is looked up again, under the mutex that keeps it loaded
+  // while it spills, so one dropped meanwhile is skipped.
+  std::string out = "[";
+  bool first = true;
+  for (const std::string &id : ids) {
+    std::lock_guard lock(g_registry_mutex);
+    const auto it = g_registry.find(id);
+    if (it == g_registry.end() || it->second->text == nullptr) continue;
+    const vix::Status s = it->second->text->spill();
+    if (!s.is_ok()) {
+      *error = "index " + id + ": " + s.message();
+      return false;
+    }
+    if (!first) out += ", ";
+    first = false;
+    out += status_json(it->first, *it->second);
+  }
+  out += "]";
+  *json = std::move(out);
+  return true;
+}
+
 }  // namespace vts::vef

@@ -45,7 +45,7 @@ The column type and the SQL surface are work in progress:
   default, when the redo log fills (villagesql-server#1685). For large
   loads, start the server with `--innodb-redo-log-capacity=2G`.
 - The maintenance functions (`bm25_indexes`, `bm25_status`, `bm25_spill`,
-  `bm25_merge`) are a temporary interface for testing and inspection. They
+  `bm25_spill_all`, `bm25_merge`) are a temporary interface for testing and inspection. They
   name an index by an internal id (`tablespace:root page`) and check no
   privileges. They will be replaced once the server can resolve an index by
   name.
@@ -157,6 +157,7 @@ SELECT bm25_indexes();          -- status of every loaded bm25 index (JSON)
 SELECT bm25_status('23:4');     -- one index, by id
 SELECT bm25_spill('23:4');      -- memtable to a segment, then merge
 SELECT bm25_merge('23:4');      -- merge as the policy asks
+SELECT bm25_spill_all();        -- spill every loaded index, one at a time
 ```
 
 An index's id is `tablespace:root page`; the tablespace is the table's
