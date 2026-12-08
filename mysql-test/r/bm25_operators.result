@@ -124,6 +124,32 @@ EXPLAIN
 SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 1;
 id
 2
+# + narrows the rows and keeps their scores: each row's score is its
+# score for 'dog fox'. Expected: 2, 1, 5, all same = 1
+SELECT o.id, o.d = p.d AS same
+FROM (SELECT id, bm25_distance(body, @q) AS d FROM docs
+ORDER BY bm25_distance(body, @q) LIMIT 10) AS o
+JOIN (SELECT id, bm25_distance(body, 'dog fox') AS d FROM docs
+ORDER BY bm25_distance(body, 'dog fox') LIMIT 10) AS p USING (id)
+ORDER BY o.d;
+id	same
+2	1
+1	1
+5	1
+# A query of no words, or only stopwords, finds nothing. Expected:
+# nothing, twice
+SET @q = bm25_query('');
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+id
+CREATE TABLE en (id INT PRIMARY KEY, body DOC(200),
+INDEX idx (body) USING EXTENDED(vsql_textsearch.bm25)
+WITH (analyzer = 'english'));
+INSERT INTO en VALUES (1, 'the fox');
+SET @q = bm25_query('+the');
+SELECT id FROM en ORDER BY bm25_distance(body, @q) LIMIT 10;
+id
+DROP TABLE en;
+SET @q = bm25_query('+dog fox');
 # A prepared statement with the query as a parameter. Expected: 2, 1, 5
 PREPARE s FROM 'SELECT id FROM docs ORDER BY bm25_distance(body, ?) LIMIT 10';
 EXECUTE s USING @q;
@@ -212,6 +238,12 @@ SET @q = bm25_query('zq100*');
 SELECT id FROM many ORDER BY bm25_distance(body, @q) LIMIT 10;
 id
 1
+# A - prefix only matches, so it has no limit. Expected: 2
+INSERT INTO many VALUES (2, 'zz top');
+SET @q = bm25_query('zz -zq*');
+SELECT id FROM many ORDER BY bm25_distance(body, @q) LIMIT 10;
+id
+2
 DROP TABLE many;
 # The operators' words are analyzed like the indexed text. Expected: 1
 CREATE TABLE en (id INT PRIMARY KEY, body DOC(200),

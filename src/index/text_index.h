@@ -249,9 +249,9 @@ class TextIndex {
   // each hit must pass validate() once the server has locked the row. Hits are
   // computed batch at a time.
   //
-  // With a filter, or a required (+) word, only documents that match it are
-  // returned, still in score order with the same scores. The filter is decided
-  // from postings before scoring, a phrase or word distance from the positions
+  // With a filter, or a +, -, phrase or group in the query, only documents
+  // that match it are returned, still in score order with the same scores.
+  // It is decided from postings before scoring, a phrase from the positions
   // of its words.
   std::unique_ptr<Scan> scan(std::string_view query_text, ReadView read_view,
                              size_t batch = 100,

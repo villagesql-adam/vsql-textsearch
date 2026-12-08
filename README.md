@@ -144,7 +144,7 @@ literal, a parameter or a user variable.
 | `-word` | No rows with the word |
 | `>word`, `<word` | The word counts 1.5 times as much, or 1 / 1.5 times (MyISAM's factors) |
 | `~word` | The word counts against a row, -0.5 times as much; it adds no rows |
-| `word*` | Every word of the index that starts with `word`; more than 1024 such words fail the search |
+| `word*` | Every word of the index that starts with `word`; more than 1024 such words, which count the words of deleted rows until a merge, fail the search, except after `-` |
 | `"a b c"` | The phrase |
 | `"a b"@N` | The words, in any order, within a run of N words: `@2` means next to each other |
 | `(a b)` | A group; an operator before it applies to the whole group |
@@ -162,8 +162,11 @@ a phrase from the positions of its words, which the memtable and the
 segments keep. `bm25_status()` counts the documents it considered
 (`filter.candidates`) and those it rejected (`filter.rejected_by_postings`).
 
-On the same rows, these operators find the same rows as InnoDB's full-text
-search. The order differs, because the scores are BM25. Where InnoDB stops
+On text that both split into the same words, these operators find the
+same rows as InnoDB's full-text search; the order differs, because the
+scores are BM25. The index's analyzer, not InnoDB's parser, splits the
+words, so text such as `fox's`, `red.fox` or `"e-mail"` can split
+differently. Where InnoDB stops
 with a syntax error, such as for two operators in a row or a `)` with no
 group, the search goes on: the last operator counts, and the rest is
 skipped. A group with no closing `)` ends with the text.
@@ -184,8 +187,8 @@ fuzzy query, so a rare misspelling does not score above the word itself.
 
 `word*` and `word@N` read every word of the index that starts with the same
 characters, so `s*` or `s@1` on a large index costs much more than a plain
-word. As in InnoDB, a phrase that repeats a word, such as `"fox fox"@3`,
-is found by one "fox".
+word. As in InnoDB, a proximity search that repeats a word, such as
+`"fox fox"@3`, is found by one "fox"; the phrase `"fox fox"` needs two.
 
 ## Maintenance (temporary interface)
 

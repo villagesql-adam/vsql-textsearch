@@ -317,7 +317,14 @@ TEST_P(TextIndexTest, PrefixOfTooManyWordsFails) {
   for (int i = 0; i < 1025; i++) text += "zq" + std::to_string(10000 + i) + " ";
   commit_insert("a", text);
   commit_insert("b", "zz top");
+  std::string limit;
+  for (int i = 0; i < 1024; i++) limit += "zr" + std::to_string(i) + " ";
+  commit_insert("c", limit);
   const auto view = oracle_.read_view();
+  // 1024 words: the limit itself works.
+  EXPECT_EQ(pks_ops("zr*", view.get()), (std::vector<std::string>{"c"}));
+  // A - prefix only matches, so it has no limit.
+  EXPECT_EQ(pks_ops("zz -zq*", view.get()), (std::vector<std::string>{"b"}));
   // 1025 words: the query fails rather than cut the rows short.
   std::unique_ptr<Scan> scan =
       index_->scan("zq*", view.get(), 100, nullptr, true);

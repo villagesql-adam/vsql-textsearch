@@ -1106,6 +1106,13 @@ std::unique_ptr<Scan> TextIndex::scan(std::string_view query_text,
         const query::RankedWord &word = node.word;
         // The terms the word stands for, with their similarity to it.
         std::vector<std::pair<std::string, double>> members;
+        if (word.prefix && !scored) {
+          // A - prefix only matches, and the filter reads every word with
+          // the prefix itself, so it has no limit.
+          query::Node n = term_node(word.term);
+          n.prefix = true;
+          return n;
+        }
         if (word.prefix) {
           std::vector<std::string> terms;
           if (status.is_ok()) status = prefix_terms_locked(word.term, &terms);
