@@ -17,7 +17,8 @@
 // How a search reaches the index today: one value carrying the ranked query
 // text and an optional filter, because a scan gets only one constant
 // argument of its ORDER BY function. bm25_query(text, filter) builds the
-// value; a plain string is a ranked query with no filter.
+// value, whose text may use the operators of query::ranked_clauses(); a
+// plain string is plain ranked text with no filter.
 //
 //   ORDER BY bm25_distance(body, bm25_query('lazy fox', 'fox & !dog'))
 //
@@ -39,21 +40,37 @@ namespace vts::vef {
 struct QueryValue {
   std::string_view text;
   std::optional<std::string_view> filter;
+  bool operators = false;  // the text uses operators
 };
 
 // The value starts with this marker, then the text's length in decimal and
-// ':', then the text, then the filter. The marker's control characters keep
-// it apart from text anyone would search for.
+// ':', then the text, then, if there is a filter, the separator and the
+// filter. The control characters keep it apart from text anyone would
+// search for.
 inline constexpr std::string_view kQueryValueMarker = "\x1f" "bm25_query\x1f";
+inline constexpr char kFilterSeparator = '\x1f';
 
 inline std::string encode_query_value(std::string_view text,
-                                      std::string_view filter) {
+                                      std::optional<std::string_view> filter) {
   std::string out(kQueryValueMarker);
   out += std::to_string(text.size());
   out += ':';
   out += text;
-  out += filter;
+  if (filter) {
+    out += kFilterSeparator;
+    out += *filter;
+  }
   return out;
+}
+
+// What scores depend on, to match a scan with the calls that score its rows:
+// the text, and whether it uses operators. The filter does not change
+// scores.
+inline std::string scoring_key(const QueryValue &q) {
+  std::string key;
+  if (q.operators) key += kFilterSeparator;
+  key += q.text;
+  return key;
 }
 
 // The parts of value, which views into it; false if it carries the marker
@@ -76,7 +93,10 @@ inline bool decode_query_value(std::string_view value, QueryValue *out) {
   }
   value.remove_prefix(colon + 1);
   if (length > value.size()) return false;
-  *out = QueryValue{value.substr(0, length), value.substr(length)};
+  const std::string_view rest = value.substr(length);
+  if (!rest.empty() && rest[0] != kFilterSeparator) return false;
+  *out = QueryValue{value.substr(0, length), std::nullopt, true};
+  if (!rest.empty()) out->filter = rest.substr(1);
   return true;
 }
 

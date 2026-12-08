@@ -518,12 +518,12 @@ bool begin(StorageCtx *ctx, const Index &index, MtrCtx::Ref /*mctx*/,
     batch = std::min(std::max(limit, kDefaultBatch), kMaxBatch);
   }
   c->scan = bi->text->scan(c->query, scan_desc.read_view(), c->oracle, batch,
-                           filter ? &*filter : nullptr);
+                           filter ? &*filter : nullptr, parts.operators);
 
   ScoringEntry entry;
   entry.id = tl_next_scoring_id++;
   entry.index = bi;
-  entry.query = c->query;
+  entry.query = scoring_key(parts);
   entry.analyzer = bi->analyzer;
   entry.params = bi->text->options().bm25;
   entry.stats = c->scan->stats();
@@ -671,7 +671,7 @@ bool standalone_score(std::string_view doc, std::string_view query,
     if (it == tf.end()) continue;
     const scoring::TermScorer scorer(entry->params, entry->stats,
                                      entry->doc_freq[i],
-                                     entry->terms[i].count);
+                                     entry->terms[i].weight);
     sum += scorer.score(it->second, scoring::encode_length(length));
   }
   *score = sum;

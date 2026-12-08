@@ -1,0 +1,101 @@
+INSTALL EXTENSION vsql_textsearch;
+CREATE TABLE docs (id INT PRIMARY KEY, body DOC(200));
+CREATE INDEX idx ON docs (body) USING EXTENDED(vsql_textsearch.bm25);
+INSERT INTO docs VALUES
+(1, 'the red fox'), (2, 'a lazy dog'), (3, 'the red dog'),
+(4, 'a colour chart'), (5, 'a color chart'), (6, 'a red car'),
+(7, 'an automobile');
+# Without operators every row with a word matches. Expected: 3, 2, 1, 6
+SELECT id FROM docs ORDER BY bm25_distance(body, 'red dog') LIMIT 10;
+id
+3
+2
+1
+6
+# A plain string reads + and - as text. Expected: 3, 2, 1, 6
+SELECT id FROM docs ORDER BY bm25_distance(body, '+red -dog') LIMIT 10;
+id
+3
+2
+1
+6
+# +red: only rows with red. Expected: 3, 1, 6
+SET @q = bm25_query('+red dog', NULL);
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+id
+3
+1
+6
+# +red -dog: red without dog. Expected: 1, 6
+SET @q = bm25_query('+red -dog', NULL);
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+id
+1
+6
+# >fox counts 1.5 times. Expected: 1.5
+SET @q = bm25_query('>fox', NULL);
+SELECT ROUND(
+(SELECT -bm25_distance(body, @q) FROM docs
+ORDER BY bm25_distance(body, @q) LIMIT 1) /
+(SELECT -bm25_distance(body, 'fox') FROM docs
+ORDER BY bm25_distance(body, 'fox') LIMIT 1), 6) AS ratio;
+ratio
+1.5
+# red ~dog: rows with dog rank lower but stay. Expected: 1, 6, 3
+SET @q = bm25_query('red ~dog', NULL);
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+id
+1
+6
+3
+# col*: words that start with col. Expected: 4 and 5
+SET @q = bm25_query('col*', NULL);
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+id
+4
+5
+# "red dog": the phrase only. Expected: 3
+SET @q = bm25_query('"red dog"', NULL);
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+id
+3
+# +red +(car automobile): red and one of the group. Expected: 6
+SET @q = bm25_query('+red +(car automobile)', NULL);
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+id
+6
+# "dog red"@3: both words in any order within a run of 3. Expected: 3
+SET @q = bm25_query('"dog red"@3', NULL);
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+id
+3
+# Operators count inside a word: red-dog is red -dog. Expected: 1, 6
+SET @q = bm25_query('red-dog', NULL);
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+id
+1
+6
+# color@1 also finds colour, one edit away, below color. Expected: 5, 4
+SET @q = bm25_query('color@1', NULL);
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+id
+5
+4
+# bm25_score and bm25_distance give the scan's scores, ~ included.
+# Expected: 1, 6, 3, all same = 1
+SET @q = bm25_query('red ~dog', NULL);
+SELECT id,
+ABS(bm25_score(id, @q) + bm25_distance(body, @q)) < 1e-9 AS same
+FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+id	same
+1	1
+6	1
+3	1
+# With a filter, both apply. Expected: 3, 6
+SET @q = bm25_query('+red dog fox', '!fox');
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+id
+3
+6
+DROP TABLE docs;
+UNINSTALL EXTENSION vsql_textsearch;

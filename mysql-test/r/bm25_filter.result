@@ -152,7 +152,7 @@ ERROR HY000: InnoDB: Custom type operation failed. See server error log for deta
 # to the column's type
 SELECT id FROM docs
 ORDER BY bm25_distance(body, bm25_query('fox', 'dog')) LIMIT 10;
-ERROR HY000: Incorrect DOC value: 'bm25_query3:foxdog' for column 'body' at row 1
+ERROR HY000: Incorrect DOC value: 'bm25_query3:foxdog' for column 'body' at row 1
 # The filter is analyzed like the indexed text
 CREATE TABLE en (id INT PRIMARY KEY, body DOC(200),
 INDEX idx (body) USING EXTENDED(vsql_textsearch.bm25)

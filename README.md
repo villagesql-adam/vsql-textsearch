@@ -31,8 +31,10 @@ The column type and the SQL surface are work in progress:
   `bm25_query('query', 'filter')`, because the server passes the index only
   one constant argument; and that value must come through a user variable
   or a prepared-statement parameter, because the server converts only a
-  literal, a parameter or a variable to the column's type. That transport
-  is temporary; the filter itself is not (see "Filters").
+  literal, a parameter or a variable to the column's type. The ranked text
+  of a `bm25_query` value can also use operators (see "Query operators").
+  That transport is temporary; the filter and the operators are not (see
+  "Filters").
 - Create the index on an empty table, then insert. `CREATE INDEX` on a
   table that already has rows stops the server with an InnoDB assertion
   (`custom_column.cc: old_index != nullptr`).
@@ -103,6 +105,62 @@ The bm25 index keys its documents by those column references (the server
 maps a reference to its row) and keeps no copy of the text. The column
 store is the one vsql-vector uses for SVECTOR.
 
+## Query operators
+
+The ranked text of a `bm25_query()` value can use the operators of InnoDB's
+Boolean full-text search (`MATCH ... AGAINST (... IN BOOLEAN MODE)`). A
+plain string has no operators: `bm25_distance(body, '+1 nucleosome')`
+searches for the words "1" and "nucleosome", so text from a search box can
+go in as it is.
+
+```sql
+SET @q = bm25_query('+lazy -cat >fox ~dog datab* "brown fox" +(car automobile)', NULL);
+SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+```
+
+| Operator | Meaning |
+|---|---|
+| `word` | Rows with the word rank higher |
+| `+word` | Only rows with the word |
+| `-word` | No rows with the word |
+| `>word`, `<word` | The word counts 1.5 times as much, or 1 / 1.5 times (MyISAM's factors) |
+| `~word` | The word counts against a row, -0.5 times as much; it adds no rows |
+| `word*` | Every word of the index that starts with `word` |
+| `"a b c"` | The phrase |
+| `"a b"@N` | The words, in any order, within a run of N words: `@2` means next to each other |
+| `(a b)` | A group; an operator before it applies to the whole group |
+
+The text is read as InnoDB reads it. The characters `* ( ) + - < > ~ @` are
+operators wherever they are, so `well-known` means `well -known`. One
+operator applies to the next word, phrase or group. A group, like the whole
+query, matches a row that has all its `+` parts and none of its `-` parts,
+and, when it has no `+` part, one of its other parts. A query of only `-` or
+`~` words finds nothing.
+
+On the same rows, these operators find the same rows as InnoDB's full-text
+search. The order differs, because the scores are BM25. Where InnoDB stops
+with a syntax error, such as for two operators in a row or a `)` with no
+group, the search goes on: the last operator counts, and the rest is
+skipped. A group with no closing `)` ends with the text.
+
+Each word goes through the index's analyzer. `+the` requires nothing,
+because "the" is a stopword. With a stemming analyzer such as `english`,
+`word*` matches the words that start with the stem of `word`: `running*`
+matches the words that start with "run".
+
+One operator is not in MySQL, where it is a syntax error: `word@1` and
+`word@2` also match the words of the index that are at most 1 or 2 edits
+away, for misspellings. An edit is an inserted, deleted or changed
+character, or two adjacent characters swapped. Only words that start with
+the same character match, at most 50 of them. A word that `@` finds counts
+1 - edits / (length of the shorter word) times as much as the word itself,
+with the document frequency of the most common of them, as in Lucene's
+fuzzy query, so a rare misspelling does not score above the word itself.
+
+`word*` and `word@N` read every word of the index that starts with the same
+characters, so `s*` or `s@1` on a large index costs much more than a plain
+word.
+
 ## Filters
 
 ```sql
@@ -122,8 +180,8 @@ The ranked text and the filter read words differently. The ranked text
 matches documents with any of its words, ranked so that documents with more
 of them score higher, as in Lucene and Elasticsearch by default and in the
 BEIR results above. In the filter, as in PostgreSQL's tsquery, a space means
-AND. To require all the words of the ranked text, repeat them in the filter:
-`bm25_query('lazy fox', 'lazy fox')`.
+AND. To require all the words of the ranked text, mark each with `+` (see
+"Query operators"): `bm25_query('+lazy +fox', NULL)`.
 
 The first argument of `bm25_query` is ranked as usual; the second is a
 Boolean filter. The scan returns only the rows whose text matches the

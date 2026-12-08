@@ -204,11 +204,11 @@ void bm25_distance_impl(CustomArg doc, BinaryArg query, RealResult out) {
     out.error("bm25_distance: invalid query");
     return;
   }
-  const std::string_view query_str = parts.text;
   double score = 0.0;
   std::string error;
   try {
-    if (!vts::vef::standalone_score(doc_str, query_str, &score, &error)) {
+    if (!vts::vef::standalone_score(doc_str, vts::vef::scoring_key(parts),
+                                    &score, &error)) {
       out.error(error);
       return;
     }
@@ -239,7 +239,8 @@ void bm25_score_impl(IntArg pk, BinaryArg query, RealResult out) {
   double score = 0.0;
   std::string error;
   try {
-    if (!vts::vef::score_by_pk(pk.value(), parts.text, &score, &error)) {
+    if (!vts::vef::score_by_pk(pk.value(), vts::vef::scoring_key(parts), &score,
+                               &error)) {
       out.error(error);
       return;
     }
@@ -250,18 +251,18 @@ void bm25_score_impl(IntArg pk, BinaryArg query, RealResult out) {
   out.set(score);
 }
 
-// bm25_query(text, filter): a ranked query with a Boolean filter, as one
-// value (vef/query_value.h). A NULL filter is no filter.
+// bm25_query(text, filter): ranked text that may use operators, with a
+// Boolean filter, as one value (vef/query_value.h). A NULL filter is no
+// filter.
 void bm25_query_impl(StringArg text, StringArg filter, StringResult out) {
   if (text.is_null()) {
     out.set_null();
     return;
   }
-  if (filter.is_null()) {
-    out.set(text.value());
-    return;
-  }
-  out.set(vts::vef::encode_query_value(text.value(), filter.value()));
+  out.set(vts::vef::encode_query_value(
+      text.value(), filter.is_null()
+                        ? std::nullopt
+                        : std::optional<std::string_view>(filter.value())));
 }
 
 // Maintenance functions. An index is named by its id, "tablespace:root
