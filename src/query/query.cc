@@ -18,8 +18,6 @@
 
 #include <algorithm>
 #include <charconv>
-#include <cmath>
-#include <cstdlib>
 #include <stdexcept>
 
 #include "analysis/utf8.h"
@@ -716,7 +714,9 @@ class RankedParser {
 bool within_distance(const std::vector<std::vector<uint32_t>> &positions,
                      uint32_t distance) {
   // Every position of every word, by position, labeled with its word; the
-  // smallest window holding all words, by two pointers.
+  // smallest windows holding all words, by two pointers. A repeated word
+  // ("fox fox") has the same positions each time, so one position can
+  // stand for both, as in InnoDB.
   std::vector<std::pair<uint32_t, size_t>> all;
   for (size_t w = 0; w < positions.size(); w++) {
     if (positions[w].empty()) return false;

@@ -312,6 +312,22 @@ TEST_P(TextIndexTest, FuzzyWordFindsCloseWordsBelowItself) {
   EXPECT_TRUE(pks_ops("xolor@1", view.get()).empty());
 }
 
+TEST_P(TextIndexTest, PrefixOfTooManyWordsFails) {
+  std::string text;
+  for (int i = 0; i < 1025; i++) text += "zq" + std::to_string(10000 + i) + " ";
+  commit_insert("a", text);
+  commit_insert("b", "zz top");
+  const auto view = oracle_.read_view();
+  // 1025 words: the query fails rather than cut the rows short.
+  std::unique_ptr<Scan> scan =
+      index_->scan("zq*", view.get(), 100, nullptr, true);
+  Hit hit;
+  bool eof = false;
+  EXPECT_FALSE(scan->next(&hit, &eof).is_ok());
+  // Fewer words are fine: zq10000 to zq10099.
+  EXPECT_EQ(pks_ops("zq100*", view.get()), (std::vector<std::string>{"a"}));
+}
+
 TEST_P(TextIndexTest, PlainTextHasNoOperators) {
   commit_insert("a", "red fox");
   commit_insert("b", "lazy dog");

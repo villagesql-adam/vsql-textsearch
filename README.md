@@ -36,14 +36,16 @@ The column type and the SQL surface are work in progress:
   (`custom_column.cc: old_index != nullptr`).
 - The tests cover the index search on its own and subqueries with the same
   query text. Joins and other query shapes are not tested.
-- A bad index option (`WITH (...)`) fails with
+- A bad index option (`WITH (...)`), or a `word*` that matches more than
+  1024 words, fails with
   `ERROR HY000: InnoDB: Custom type operation failed. See server error log
   for details.` The reason is only in the server error log.
 - A large load can hang a server with a small redo log, such as MTR's 10M
   default, when the redo log fills (villagesql-server#1685). For large
   loads, start the server with `--innodb-redo-log-capacity=2G`.
 - The maintenance functions (`bm25_indexes`, `bm25_status`, `bm25_spill`,
-  `bm25_spill_all`, `bm25_merge`) are a temporary interface for testing and inspection. They
+  `bm25_spill_all`, `bm25_merge`) are a temporary interface for testing
+  and inspection. They
   name an index by an internal id (`tablespace:root page`) and check no
   privileges. They will be replaced once the server can resolve an index by
   name.
@@ -88,9 +90,9 @@ scan did not return it fails the same way. An `UNSIGNED` key can also, in
 rare cases, return the score of another row (one whose id differs by
 2^(bits-1)), so do not use it on such tables.
 
-`bm25_highlight(column, 'query')` returns the document with each word that
-the search ranks by wrapped in `<b>` and `</b>`, in the form the document
-has it ("Foxes" for the query "fox"). Like `bm25_distance`, it needs a scan
+`bm25_highlight(column, 'query')` returns the document as HTML, with each
+word that the search ranks by wrapped in `<b>` and `</b>`, in the form the
+document has it ("Foxes" for the query "fox"). Like `bm25_distance`, it needs a scan
 of the same query, and it finds words with the index's analyzer:
 
 ```sql
@@ -98,8 +100,9 @@ SELECT id, bm25_highlight(body, 'lazy fox') AS marked
 FROM docs ORDER BY bm25_distance(body, 'lazy fox') LIMIT 10;
 ```
 
-A `~` word is not marked. The rest of the text is returned as
-it is, without HTML escaping, and the whole document is returned.
+The rest of the text is HTML-escaped (`&`, `<`, `>`, `"` and `'`), so the
+marks are the only tags, and the whole document is returned. A `~` word is
+not marked.
 
 `DOC(n)` is text of up to `n` bytes of UTF-8, `n` from 1 to 16303. The
 extension keeps DOC values in its own column store, in fixed-size records
@@ -141,7 +144,7 @@ literal, a parameter or a user variable.
 | `-word` | No rows with the word |
 | `>word`, `<word` | The word counts 1.5 times as much, or 1 / 1.5 times (MyISAM's factors) |
 | `~word` | The word counts against a row, -0.5 times as much; it adds no rows |
-| `word*` | Every word of the index that starts with `word` |
+| `word*` | Every word of the index that starts with `word`; more than 1024 such words fail the search |
 | `"a b c"` | The phrase |
 | `"a b"@N` | The words, in any order, within a run of N words: `@2` means next to each other |
 | `(a b)` | A group; an operator before it applies to the whole group |
@@ -181,7 +184,8 @@ fuzzy query, so a rare misspelling does not score above the word itself.
 
 `word*` and `word@N` read every word of the index that starts with the same
 characters, so `s*` or `s@1` on a large index costs much more than a plain
-word.
+word. As in InnoDB, a phrase that repeats a word, such as `"fox fox"@3`,
+is found by one "fox".
 
 ## Maintenance (temporary interface)
 
@@ -194,7 +198,8 @@ SELECT bm25_indexes();          -- status of every loaded bm25 index (JSON)
 SELECT bm25_status('23:4');     -- one index, by id
 SELECT bm25_spill('23:4');      -- memtable to a segment, then merge
 SELECT bm25_merge('23:4');      -- merge as the policy asks
-SELECT bm25_spill_all();        -- spill every loaded index, one at a time
+SELECT bm25_spill_all();        -- spill every loaded index, one at a time;
+                                -- an index that fails gets {"id", "error"}
 ```
 
 An index's id is `tablespace:root page`; the tablespace is the table's

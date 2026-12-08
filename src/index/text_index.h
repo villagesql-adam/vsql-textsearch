@@ -244,10 +244,9 @@ class TextIndex {
   }
 
   // Ranked scan over the terms of query text, with the operators of
-  // query::ranked_clauses() if operators is set. read_view nullptr is a
-  // locking
-  // read: it sees every version whose delete has not committed, and each hit
-  // must pass validate() once the server has locked the row. Hits are
+  // query::parse_ranked() if operators is set. read_view nullptr is a
+  // locking read: it sees every version whose delete has not committed, and
+  // each hit must pass validate() once the server has locked the row. Hits are
   // computed batch at a time.
   //
   // With a filter, or a required (+) word, only documents that match it are
@@ -301,8 +300,8 @@ class TextIndex {
   Status fuzzy_terms_locked(
       const std::string &term, uint32_t max_edits,
       std::vector<std::pair<std::string, uint32_t>> *out) const;
-  // The terms of the index that start with prefix, in order. Needs the
-  // latch.
+  // The terms of the index that start with prefix, in order; an error if
+  // there are more than kMaxPrefixTerms. Needs the latch.
   Status prefix_terms_locked(const std::string &prefix,
                              std::vector<std::string> *out) const;
   // Compiles node into out, adding its leaves to scan.

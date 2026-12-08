@@ -218,8 +218,8 @@ void bm25_distance_impl(CustomArg doc, BinaryArg query, RealResult out) {
   out.set(-score);
 }
 
-// bm25_highlight(doc, query): the document with the words the scan of the
-// same query ranks by wrapped in <b> and </b>.
+// bm25_highlight(doc, query): the document as HTML, with the words the scan
+// of the same query ranks by wrapped in <b> and </b>.
 void bm25_highlight_impl(CustomArg doc, BinaryArg query, StringResult out) {
   if (doc.is_null() || query.is_null()) {
     out.set_null();
@@ -307,13 +307,7 @@ void bm25_indexes_impl(StringResult out) {
 
 void bm25_spill_all_impl(StringResult out) {
   try {
-    std::string json;
-    std::string error;
-    if (!vts::vef::spill_all_indexes(&json, &error)) {
-      out.error(error);
-      return;
-    }
-    out.set(json);
+    out.set(vts::vef::spill_all_indexes());
   } catch (...) {
     out.error("bm25_spill_all: internal error");
   }
@@ -451,9 +445,9 @@ VEF_GENERATE_ENTRY_POINTS(
               .returns(::vsql::STRING)
               .param(DOC)
               .param(::vsql::BINARY)
-              // Each match adds 7 bytes, and matches are at least a byte
-              // apart.
-              .max_result_length(8 * kMaxDocBytes)
+              // An escaped byte takes at most 6 bytes, and each match adds
+              // 7 around at least one byte.
+              .max_result_length(13 * kMaxDocBytes)
               .build())
     .func(::vsql::make_func<&bm25_query_impl>("bm25_query")
               .returns(::vsql::STRING)

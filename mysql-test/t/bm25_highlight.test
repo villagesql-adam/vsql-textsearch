@@ -1,5 +1,5 @@
-# bm25_highlight(doc, query): the document with the words that the scan of
-# the same query ranks by wrapped in <b> and </b>.
+# bm25_highlight(doc, query): the document as HTML, with the words that the
+# scan of the same query ranks by wrapped in <b> and </b>.
 
 INSTALL EXTENSION vsql_textsearch;
 
@@ -20,6 +20,15 @@ FROM docs ORDER BY bm25_distance(body, 'fox dog') LIMIT 10;
 SET @q = bm25_query('fox ~dog');
 SELECT id, bm25_highlight(body, @q) AS h
 FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+
+--echo # The result is HTML: the text is escaped, so the marks are the only
+--echo # tags. Expected: <b>fox</b> &lt;i&gt; &amp; &quot;a&quot; &#39;b&#39;
+CREATE TABLE esc (id INT PRIMARY KEY, body DOC(100));
+CREATE INDEX idx ON esc (body) USING EXTENDED(vsql_textsearch.bm25);
+INSERT INTO esc VALUES (1, 'fox <i> & "a" \'b\'');
+SELECT bm25_highlight(body, 'fox') AS h
+FROM esc ORDER BY bm25_distance(body, 'fox') LIMIT 1;
+DROP TABLE esc;
 
 --echo # NULL arguments give NULL
 SELECT id, bm25_highlight(body, NULL) AS h

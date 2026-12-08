@@ -151,6 +151,26 @@ SELECT id FROM docs
 ORDER BY bm25_distance(body, bm25_query('+dog fox')) LIMIT 10;
 DROP TABLE docs;
 
+--echo # A prefix of more than 1024 words of the index fails, rather than
+--echo # cut its rows short; the reason is in the server error log
+call mtr.add_suppression("matches more than 1024 words of the index");
+CREATE TABLE many (id INT PRIMARY KEY, body DOC(16000),
+  INDEX idx (body) USING EXTENDED(vsql_textsearch.bm25)
+  WITH (analyzer = 'simple'));
+SET SESSION cte_max_recursion_depth = 2000;
+SET SESSION group_concat_max_len = 100000;
+SELECT GROUP_CONCAT(CONCAT('zq', 10000 + n) SEPARATOR ' ') INTO @t
+FROM (WITH RECURSIVE s(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM s
+                             WHERE n < 1024) SELECT n FROM s) AS t;
+INSERT INTO many VALUES (1, @t);
+SET @q = bm25_query('zq*');
+--error ER_VILLAGESQL_GENERIC_ERROR
+SELECT id FROM many ORDER BY bm25_distance(body, @q) LIMIT 10;
+--echo # Expected: 1
+SET @q = bm25_query('zq100*');
+SELECT id FROM many ORDER BY bm25_distance(body, @q) LIMIT 10;
+DROP TABLE many;
+
 --echo # The operators' words are analyzed like the indexed text. Expected: 1
 CREATE TABLE en (id INT PRIMARY KEY, body DOC(200),
   INDEX idx (body) USING EXTENDED(vsql_textsearch.bm25)

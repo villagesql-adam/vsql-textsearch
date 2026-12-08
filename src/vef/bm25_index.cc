@@ -704,6 +704,30 @@ bool highlight(std::string_view doc, std::string_view query, std::string *out,
     }
   });
   std::sort(ranges.begin(), ranges.end());
+  // HTML: the text is escaped, so that the marks are the only tags.
+  auto append = [out](std::string_view text) {
+    for (const char c : text) {
+      switch (c) {
+        case '&':
+          out->append("&amp;");
+          break;
+        case '<':
+          out->append("&lt;");
+          break;
+        case '>':
+          out->append("&gt;");
+          break;
+        case '"':
+          out->append("&quot;");
+          break;
+        case '\'':
+          out->append("&#39;");
+          break;
+        default:
+          out->push_back(c);
+      }
+    }
+  };
   out->clear();
   size_t pos = 0;
   for (size_t i = 0; i < ranges.size();) {
@@ -712,13 +736,13 @@ bool highlight(std::string_view doc, std::string_view query, std::string *out,
     for (i++; i < ranges.size() && ranges[i].first <= end; i++) {
       end = std::max(end, ranges[i].second);
     }
-    out->append(doc.substr(pos, start - pos));
+    append(doc.substr(pos, start - pos));
     out->append("<b>");
-    out->append(doc.substr(start, end - start));
+    append(doc.substr(start, end - start));
     out->append("</b>");
     pos = end;
   }
-  out->append(doc.substr(pos));
+  append(doc.substr(pos));
   return true;
 }
 
@@ -860,7 +884,7 @@ bool merge_index(std::string_view id, std::string *json, std::string *error) {
       id, [](vix::TextIndex &t) { return t.merge(); }, json, error);
 }
 
-bool spill_all_indexes(std::string *json, std::string *error) {
+std::string spill_all_indexes() {
   std::vector<std::string> ids;
   {
     std::lock_guard lock(g_registry_mutex);
@@ -876,18 +900,22 @@ bool spill_all_indexes(std::string *json, std::string *error) {
     std::lock_guard lock(g_registry_mutex);
     const auto it = g_registry.find(id);
     if (it == g_registry.end() || it->second->text == nullptr) continue;
+    // One index that fails does not stop the others; its entry says why.
     const vix::Status s = it->second->text->spill();
-    if (!s.is_ok()) {
-      *error = "index " + id + ": " + s.message();
-      return false;
-    }
     if (!first) out += ", ";
     first = false;
-    out += status_json(it->first, *it->second);
+    if (s.is_ok()) {
+      out += status_json(it->first, *it->second);
+    } else {
+      out += "{\"id\": ";
+      json_string(&out, id);
+      out += ", \"error\": ";
+      json_string(&out, s.message());
+      out += "}";
+    }
   }
   out += "]";
-  *json = std::move(out);
-  return true;
+  return out;
 }
 
 }  // namespace vts::vef

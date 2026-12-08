@@ -84,7 +84,8 @@ struct Node {
 
 // True if positions, one sorted list for each word, hold one position of
 // each word, all within a run of distance positions (the last less than
-// distance after the first), as InnoDB's "a b"@N matches.
+// distance after the first), as InnoDB's "a b"@N matches. As in InnoDB, a
+// word given twice ("fox fox") is found by one position.
 bool within_distance(const std::vector<std::vector<uint32_t>> &positions,
                      uint32_t distance);
 

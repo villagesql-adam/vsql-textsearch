@@ -37,6 +37,9 @@ constexpr size_t kAppendChunk = 1 << 20;
 
 // Most terms one fuzzy word matches, as Lucene's FuzzyQuery default.
 constexpr size_t kMaxFuzzyTerms = 50;
+// Most terms one word* may match. Each is a term of the search; past this,
+// the query fails, so that its rows are never cut short.
+constexpr size_t kMaxPrefixTerms = 1024;
 
 query::Node any_of(std::vector<query::Node> nodes) {
   if (nodes.size() == 1) return std::move(nodes[0]);
@@ -1006,8 +1009,13 @@ Status TextIndex::fuzzy_terms_locked(
   analysis::decode_utf8(term, &first);
   const std::string_view prefix = std::string_view(term).substr(0, first);
   std::set<std::pair<uint32_t, std::string>> found;
+  // Every term with the first character is a candidate. Most differ too
+  // much in length, which is cheap to see, to need the edit distance.
+  const size_t length = analysis::count_code_points(term);
   auto consider = [&](std::string_view t) {
     if (t == term) return;
+    const size_t n = analysis::count_code_points(t);
+    if ((n > length ? n - length : length - n) > max_edits) return;
     const uint32_t edits = query::edit_distance(term, t, max_edits);
     if (edits <= max_edits) found.emplace(edits, std::string(t));
   };
@@ -1037,6 +1045,11 @@ Status TextIndex::prefix_terms_locked(const std::string &prefix,
   }
   for (const auto &[t, id] : term_ids_) {
     if (t.starts_with(prefix)) terms.insert(t);
+  }
+  if (terms.size() > kMaxPrefixTerms) {
+    return Status::error(prefix + "* matches more than " +
+                         std::to_string(kMaxPrefixTerms) +
+                         " words of the index; use a longer prefix");
   }
   out->assign(terms.begin(), terms.end());
   return Status::ok();

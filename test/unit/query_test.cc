@@ -148,6 +148,8 @@ TEST_F(QueryTest, WithinDistance) {
   EXPECT_FALSE(within_distance({{0}, {1}}, 1));
   EXPECT_TRUE(within_distance({{10, 20}, {1, 17}, {19}}, 4));  // 17..20
   EXPECT_FALSE(within_distance({{1}, {}}, 5));
+  // As in InnoDB, "fox fox"@N is found by one fox.
+  EXPECT_TRUE(within_distance({{4}, {4}}, 2));
 }
 
 TEST_F(QueryTest, EditDistance) {
