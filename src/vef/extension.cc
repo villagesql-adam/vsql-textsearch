@@ -220,6 +220,40 @@ void bm25_distance_impl(CustomArg doc, BinaryArg query, RealResult out) {
   out.set(-score);
 }
 
+// bm25_highlight(doc, query): the document with the words the scan of the
+// same query ranks by wrapped in <b> and </b>.
+void bm25_highlight_impl(CustomArg doc, BinaryArg query, StringResult out) {
+  if (doc.is_null() || query.is_null()) {
+    out.set_null();
+    return;
+  }
+  const auto dv = doc.value();
+  std::string_view doc_str;
+  std::string_view value;
+  QueryValue parts;
+  if (!key_doc_text(dv.data(), dv.size(), &doc_str)) {
+    out.error("bm25_highlight: invalid DOC value");
+    return;
+  }
+  if (!query_bytes_text(query.value(), &value) ||
+      !decode_query_value(value, &parts)) {
+    out.error("bm25_highlight: invalid query");
+    return;
+  }
+  try {
+    std::string text;
+    std::string error;
+    if (!vts::vef::highlight(doc_str, vts::vef::scoring_key(parts), &text,
+                             &error)) {
+      out.error(error);
+      return;
+    }
+    out.set(text);
+  } catch (...) {
+    out.error("bm25_highlight: internal error");
+  }
+}
+
 // bm25_score(pk, query): the score the bm25 scan with this query text ranked
 // the row with this primary key by, without reading its document. Higher is
 // better (it is -bm25_distance). Supports a primary key of one signed
@@ -418,6 +452,14 @@ VEF_GENERATE_ENTRY_POINTS(
               .returns(::vsql::REAL)
               .param(::vsql::INT)
               .param(::vsql::BINARY)
+              .build())
+    .func(::vsql::make_func<&bm25_highlight_impl>("bm25_highlight")
+              .returns(::vsql::STRING)
+              .param(DOC)
+              .param(::vsql::BINARY)
+              // Each match adds 7 bytes, and matches are at least a byte
+              // apart.
+              .max_result_length(8 * kMaxDocBytes)
               .build())
     .func(::vsql::make_func<&bm25_query_impl>("bm25_query")
               .returns(::vsql::STRING)

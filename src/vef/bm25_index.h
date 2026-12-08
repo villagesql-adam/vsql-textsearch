@@ -198,6 +198,12 @@ void end(Index::Cursor *cursor);
 bool standalone_score(std::string_view doc, std::string_view query,
                       double *score, std::string *error);
 
+// doc with each word the scan of query ranks by wrapped in <b> and </b>,
+// the words found with the index's analyzer. Needs an open scan of the
+// same query, as standalone_score() does; the text is not escaped.
+bool highlight(std::string_view doc, std::string_view query, std::string *out,
+               std::string *error);
+
 // The score an open bm25 scan with this query text returned for the row with
 // this primary key (an integer key of at most 8 bytes). False, with *error
 // set, when no open scan returned it, or scans of two indexes did.

@@ -92,6 +92,19 @@ scan did not return it fails the same way. An `UNSIGNED` key can also, in
 rare cases, return the score of another row (one whose id differs by
 2^(bits-1)), so do not use it on such tables.
 
+`bm25_highlight(column, 'query')` returns the document with each word that
+the search ranks by wrapped in `<b>` and `</b>`, in the form the document
+has it ("Foxes" for the query "fox"). Like `bm25_distance`, it needs a scan
+of the same query, and it finds words with the index's analyzer:
+
+```sql
+SELECT id, bm25_highlight(body, 'lazy fox') AS marked
+FROM docs ORDER BY bm25_distance(body, 'lazy fox') LIMIT 10;
+```
+
+The words of a filter are not marked. The rest of the text is returned as
+it is, without HTML escaping, and the whole document is returned.
+
 `DOC(n)` is text of up to `n` bytes of UTF-8, `n` from 1 to 16303. The
 extension keeps DOC values in its own column store, in fixed-size records
 of `n + 2` bytes, and the row holds a reference to the value. Choose `n`
