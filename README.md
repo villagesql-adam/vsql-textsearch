@@ -27,20 +27,16 @@ The column type and the SQL surface are work in progress:
   at most 16303 bytes. VARCHAR and TEXT columns are not supported yet.
 - A search is `ORDER BY bm25_distance(column, 'query') LIMIT n`, served by
   the index, and `bm25_distance` works only in a query the index serves. A
-  Boolean filter rides along inside the query argument,
-  `bm25_query('query', 'filter')`, because the server passes the index only
-  one constant argument; and that value must come through a user variable
-  or a prepared-statement parameter, because the server converts only a
-  literal, a parameter or a variable to the column's type. The ranked text
-  of a `bm25_query` value can also use operators (see "Query operators").
-  That transport is temporary; the filter and the operators are not (see
-  "Filters").
+  query with operators is a `bm25_query('query')` value (see "Query
+  operators"), which must come through a user variable or a
+  prepared-statement parameter, because the server converts only a
+  literal, a parameter or a variable to the column's type.
 - Create the index on an empty table, then insert. `CREATE INDEX` on a
   table that already has rows stops the server with an InnoDB assertion
   (`custom_column.cc: old_index != nullptr`).
 - The tests cover the index search on its own and subqueries with the same
   query text. Joins and other query shapes are not tested.
-- A bad index option (`WITH (...)`) or a bad filter fails with
+- A bad index option (`WITH (...)`) fails with
   `ERROR HY000: InnoDB: Custom type operation failed. See server error log
   for details.` The reason is only in the server error log.
 - A large load can hang a server with a small redo log, such as MTR's 10M
@@ -102,7 +98,7 @@ SELECT id, bm25_highlight(body, 'lazy fox') AS marked
 FROM docs ORDER BY bm25_distance(body, 'lazy fox') LIMIT 10;
 ```
 
-The words of a filter are not marked. The rest of the text is returned as
+A `~` word is not marked. The rest of the text is returned as
 it is, without HTML escaping, and the whole document is returned.
 
 `DOC(n)` is text of up to `n` bytes of UTF-8, `n` from 1 to 16303. The
@@ -127,9 +123,16 @@ searches for the words "1" and "nucleosome", so text from a search box can
 go in as it is.
 
 ```sql
-SET @q = bm25_query('+lazy -cat >fox ~dog datab* "brown fox" +(car automobile)', NULL);
+SET @q = bm25_query('+lazy -cat >fox ~dog datab* "brown fox" +(car automobile)');
 SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
+
+-- or, from an application, the value as a parameter:
+--   ... ORDER BY bm25_distance(body, ?) LIMIT 10
 ```
+
+`bm25_distance(body, bm25_query(...))` directly is refused ("Incorrect DOC
+value"): the server converts the query to the column's type only from a
+literal, a parameter or a user variable.
 
 | Operator | Meaning |
 |---|---|
@@ -149,6 +152,12 @@ operator applies to the next word, phrase or group. A group, like the whole
 query, matches a row that has all its `+` parts and none of its `-` parts,
 and, when it has no `+` part, one of its other parts. A query of only `-` or
 `~` words finds nothing.
+
+The index decides `+`, `-`, phrases and groups from its postings, for each
+document whose score would enter the results, without reading any document:
+a phrase from the positions of its words, which the memtable and the
+segments keep. `bm25_status()` counts the documents it considered
+(`filter.candidates`) and those it rejected (`filter.rejected_by_postings`).
 
 On the same rows, these operators find the same rows as InnoDB's full-text
 search. The order differs, because the scores are BM25. Where InnoDB stops
@@ -173,49 +182,6 @@ fuzzy query, so a rare misspelling does not score above the word itself.
 `word*` and `word@N` read every word of the index that starts with the same
 characters, so `s*` or `s@1` on a large index costs much more than a plain
 word.
-
-## Filters
-
-```sql
-SET @q = bm25_query('lazy fox', 'dog & !cat');
-SELECT id FROM docs ORDER BY bm25_distance(body, @q) LIMIT 10;
-
--- or, from an application, the value as a parameter:
---   ... ORDER BY bm25_distance(body, ?) LIMIT 10
-```
-
-`bm25_distance(body, bm25_query(...))` directly is refused ("Incorrect DOC
-value"): the server converts the query to the column's type only from a
-literal, a parameter or a user variable.
-
-The ranked text and the filter read words differently. The ranked text
-(the second argument of `bm25_distance`, or the first of `bm25_query`)
-matches documents with any of its words, ranked so that documents with more
-of them score higher, as in Lucene and Elasticsearch by default and in the
-BEIR results above. In the filter, as in PostgreSQL's tsquery, a space means
-AND. To require all the words of the ranked text, mark each with `+` (see
-"Query operators"): `bm25_query('+lazy +fox', NULL)`.
-
-The first argument of `bm25_query` is ranked as usual; the second is a
-Boolean filter. The scan returns only the rows whose text matches the
-filter, still in score order and with the same scores, so `LIMIT` counts
-matching rows. A NULL filter is no filter. The filter syntax follows
-PostgreSQL's tsquery operators: `a & b`, `a | b`, `!a`, grouping, `a b`
-(both), `"a b c"` (phrase), `a <-> b` and `a <3> b` (word distance), and
-`datab*` (prefix). It is analyzed with the index's analyzer, like the
-indexed text. The filter narrows what the ranked query finds; it does not
-add rows the ranked query does not find.
-
-The index decides the whole filter from its postings, for each document
-whose score would enter the results, without reading any document: a phrase or word distance from the positions
-of its words, which the memtable and the segments keep. Scoring never reads
-positions. `bm25_status()` counts the documents a filter considered
-(`filter.candidates`) and those it rejected (`filter.rejected_by_postings`).
-
-Only the way the filter reaches the scan is temporary
-(src/vef/query_value.h). The filter's evaluation over postings
-(src/index/text_index.cc) is meant to stay once the server can pass the
-filter as its own argument.
 
 ## Maintenance (temporary interface)
 

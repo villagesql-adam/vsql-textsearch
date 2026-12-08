@@ -491,20 +491,12 @@ bool begin(StorageCtx *ctx, const Index &index, MtrCtx::Ref /*mctx*/,
   if (c == nullptr) return fail(err, err_len, "out of memory");
   // The server converts the query to the column's type, DOC.
   std::string_view value;
-  QueryValue parts;
-  if (!key_doc_text(key[0].data, key[0].length, &value) ||
-      !decode_query_value(value, &parts)) {
+  if (!key_doc_text(key[0].data, key[0].length, &value)) {
     return fail(err, err_len, "invalid query in the scan key");
   }
+  const QueryValue parts = decode_query_value(value);
   c->query = std::string(parts.text);
   c->locking = scan_desc.needs_trx_ref();
-  // The filter, decided from postings in the scan.
-  std::optional<query::BooleanQuery> filter;
-  if (parts.filter) {
-    std::string error;
-    filter = query::BooleanQuery::parse(*bi->analyzer, *parts.filter, &error);
-    if (!filter) return fail(err, err_len, "filter: %s", error.c_str());
-  }
 
   // An exact limit is all the server reads. Otherwise rows past the limit
   // may be filtered out, so start larger; the scan computes more as needed.
@@ -518,7 +510,7 @@ bool begin(StorageCtx *ctx, const Index &index, MtrCtx::Ref /*mctx*/,
     batch = std::min(std::max(limit, kDefaultBatch), kMaxBatch);
   }
   c->scan = bi->text->scan(c->query, scan_desc.read_view(), c->oracle, batch,
-                           filter ? &*filter : nullptr, parts.operators);
+                           /*filter=*/nullptr, parts.operators);
 
   ScoringEntry entry;
   entry.id = tl_next_scoring_id++;

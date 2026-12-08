@@ -183,9 +183,7 @@ bool query_bytes_text(Span<const unsigned char> bytes, std::string_view *text) {
   return true;
 }
 
-// The document is a DOC value, which the server passes as it is stored. Only
-// the ranked text of the query counts: a filter decides which rows the scan
-// returns, not their scores.
+// The document is a DOC value, which the server passes as it is stored.
 void bm25_distance_impl(CustomArg doc, BinaryArg query, RealResult out) {
   if (doc.is_null() || query.is_null()) {
     out.set_null();
@@ -199,11 +197,11 @@ void bm25_distance_impl(CustomArg doc, BinaryArg query, RealResult out) {
     out.error("bm25_distance: invalid DOC value");
     return;
   }
-  if (!query_bytes_text(query.value(), &value) ||
-      !decode_query_value(value, &parts)) {
+  if (!query_bytes_text(query.value(), &value)) {
     out.error("bm25_distance: invalid query");
     return;
   }
+  parts = decode_query_value(value);
   double score = 0.0;
   std::string error;
   try {
@@ -235,11 +233,11 @@ void bm25_highlight_impl(CustomArg doc, BinaryArg query, StringResult out) {
     out.error("bm25_highlight: invalid DOC value");
     return;
   }
-  if (!query_bytes_text(query.value(), &value) ||
-      !decode_query_value(value, &parts)) {
+  if (!query_bytes_text(query.value(), &value)) {
     out.error("bm25_highlight: invalid query");
     return;
   }
+  parts = decode_query_value(value);
   try {
     std::string text;
     std::string error;
@@ -265,11 +263,11 @@ void bm25_score_impl(IntArg pk, BinaryArg query, RealResult out) {
   }
   std::string_view value;
   QueryValue parts;
-  if (!query_bytes_text(query.value(), &value) ||
-      !decode_query_value(value, &parts)) {
+  if (!query_bytes_text(query.value(), &value)) {
     out.error("bm25_score: invalid query");
     return;
   }
+  parts = decode_query_value(value);
   double score = 0.0;
   std::string error;
   try {
@@ -285,18 +283,14 @@ void bm25_score_impl(IntArg pk, BinaryArg query, RealResult out) {
   out.set(score);
 }
 
-// bm25_query(text, filter): ranked text that may use operators, with a
-// Boolean filter, as one value (vef/query_value.h). A NULL filter is no
-// filter.
-void bm25_query_impl(StringArg text, StringArg filter, StringResult out) {
+// bm25_query(text): ranked text that uses operators, as one value
+// (vef/query_value.h).
+void bm25_query_impl(StringArg text, StringResult out) {
   if (text.is_null()) {
     out.set_null();
     return;
   }
-  out.set(vts::vef::encode_query_value(
-      text.value(), filter.is_null()
-                        ? std::nullopt
-                        : std::optional<std::string_view>(filter.value())));
+  out.set(vts::vef::encode_query_value(text.value()));
 }
 
 // Maintenance functions. An index is named by its id, "tablespace:root
@@ -463,7 +457,6 @@ VEF_GENERATE_ENTRY_POINTS(
               .build())
     .func(::vsql::make_func<&bm25_query_impl>("bm25_query")
               .returns(::vsql::STRING)
-              .param(::vsql::STRING)
               .param(::vsql::STRING)
               .deterministic()
               .max_result_length(kMaxDocBytes)
